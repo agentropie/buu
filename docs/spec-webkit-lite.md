@@ -12,7 +12,7 @@ buu drives tabs with `chrome.debugger` (CDP) and Playwright `connectOverCDP`. Se
 - Search does NOT honor the fixed `key`. It gives the unpacked buu extension the ID `ahcnokffonckjanbhbpgoefoonpimhef` (from `~/Library/Application Support/Search/Extensions/installed.json`, entry with `source` = the buu `extension/` folder).
 - After adding `chrome-extension://ahcnokffonckjanbhbpgoefoonpimhef/` to `allowed_origins` by hand, `buu status` shows `search ... ext 0.1.0` and `buu tabs` lists the user's tabs. `buu js` then fails with the debugger error above.
 - Search's granted permissions for buu: `alarms, nativeMessaging, scripting, site:<all_urls>, storage, tabs`. No `debugger`, no `tabGroups`.
-- The shim implements `scripting.executeScript` (`func`/`files`, wraps funcs as `__searchFunction`) and `tabs.*` (query, create, update, remove, reload, group). `tabs.captureVisibleTab` is not in the shim; it may be native WKWebExtension (Safari supports it). Unverified.
+- Worker `scripting.executeScript` function and MAIN injections pass through to native WebKit when available. `__searchFunction` serialization is used by the embedded-frame relay. The shim supplies no `tabs.captureVisibleTab`; native availability and behavior require live verification.
 - Search's processed copy of the extension: `~/Library/Application Support/Search/Extensions/<id>/` (`background.js` = shim + our code, `search-shim.js`, `search-shim-content.js`). Read it to check API behavior. Never edit it.
 
 ## Goal
@@ -28,20 +28,22 @@ The same `buu js` workflow works in Search with a reduced, Playwright-like API. 
 
 ### 2. Capability detection
 
-- `getInfo` adds `cdp: boolean`. The extension sets it by probing once: `chrome.debugger?.attach` exists and is not Search's stub. Simplest robust probe: try `chrome.debugger.getTargets()` and check for the Search error on a no-op attach to a known-bad tab, or detect the shim (`globalThis.__searchShim`-like marker, check the shim source). Pick one, document it.
+- The extension worker sets `getInfo.cdp` to false when `globalThis.__searchShim === true`. The host carries the flag to the registry and kernel. A missing flag defaults to CDP.
 - `buu status` shows `lite` after the browser name when `cdp` is false.
 
 ### 3. Extension RPC (lite)
 
 New methods, used only when `cdp` is false. All existing methods keep working for tab bookkeeping (`listUserTabs`, `createTab`, `claimTab`, `closeTab`, `endSession`, lent tabs, badges). `createTab`/`claimTab` must not call `chrome.debugger` in lite mode. Tab groups stay best effort (`tabGroups` absent → skip).
 
-- `lite.navigate {tabId, url, waitUntil}` → `tabs.update`, then wait for `tabs.onUpdated` status `complete` (timeout from the call).
-- `lite.exec {tabId, op, args, world}` → `scripting.executeScript` with one fixed function in the extension that runs a named op. Ops (no eval needed): `query` (count/text/innerText/value/attribute/visible/boundingBox of the Nth match), `click` (scrollIntoView, then dispatch pointerdown/mousedown/pointerup/mouseup/click, plus `.click()` fallback for elements that ignore synthetic mouse events — pick one, document it), `fill` (focus, set value via the native setter, dispatch `input` + `change`), `press` (keydown/keypress/keyup on the active element; Enter submits the form if no handler did), `select`, `check`, `scroll`, `content` (outerHTML), `text` (document.body.innerText), `snapshot` (lite aria snapshot: role/name/text tree of visible elements, capped), `waitFor` (poll a selector state).
+- `lite.navigate {tabId, url, waitUntil}` registers a waiter before issuing navigation and feeds it from the worker's tab update and removal listeners. `load` waits for completion, and `commit` returns once the destination URL commits or the load completes. The waiter checks the requested tab and navigation and cleans up on success, failure, close, or timeout.
+- `lite.exec {tabId, op, args, world}` uses one fixed `scripting.executeScript` function. Ops include `query` (count, text, innerText, value, attribute, visibility and bounding box), `click`, `fill`, `press`, `select`, `check`, `scroll`, `content` (outerHTML), `text` (body innerText), `snapshot` (capped role/name/text tree), and `waitFor` (poll a selector state).
 - Selectors: CSS, plus Playwright-style `text=...`, `role=button[name="..."]` resolved in the page function (simple implementations: role from tag/ARIA role, name from aria-label/text/label/alt).
 - `lite.eval {tabId, source, arg}` → run agent code in the page. Try MAIN world `(0, eval)`; if the page CSP blocks it, return a clear error that says to use the fixed ops. Do not inject `<script>` tags.
-- `lite.screenshot {tabId}` → `tabs.captureVisibleTab(windowId, {format: 'png'})`. It only captures the visible tab: if the tab is not active, return the error `buu lite: screenshot needs the tab to be visible; use handoff() or claim the visible tab`. Never raise a tab on our own. If `captureVisibleTab` is missing in Search, the error says so.
+- `lite.screenshot {tabId}` uses native `tabs.captureVisibleTab(windowId, {format: 'png'})` when available. It checks the active tab in the requested tab's window before and after capture and discards results after a tab switch. On an inactive tab it reports `buu lite: screenshot needs the tab to be visible; use handoff() or claim the visible tab`.
 - Frames: top frame only in v1 lite.
-- Popups/new tabs: `tabs.onCreated` with `openerTabId` in a session → add to the session, like today.
+- Popups/new tabs join a lite session only when `tabs.onCreated.openerTabId` names a tab owned by that session. Group operations require the `tabGroups` grant.
+
+Lite click uses DOM activation (`element.click()` where available). Press sends synthetic keyboard events and uses `requestSubmit()` for an unmodified Enter on a form input or submit button when the events leave it uncancelled and no synchronous submit event has fired. Locator operations default to a 5-second timeout and accept `{ timeout }` in milliseconds within the CLI call's deadline.
 
 ### 4. Kernel (lite)
 
@@ -49,7 +51,7 @@ New methods, used only when `cdp` is false. All existing methods keep working fo
 - `LitePage` API (subset of Playwright, same signatures where possible): `goto(url, {waitUntil})`, `url()`, `title()`, `reload()`, `goBack()`, `content()`, `evaluate(fnOrString, arg)` (functions are sent as source), `screenshot({path})`, `waitForTimeout(ms)`, `waitForLoadState()`, `waitForSelector(sel, {state, timeout})`, `click(sel)`, `fill(sel, v)`, `press(sel, key)`, `selectOption`, `check`, `textContent`, `innerText`, `inputValue`, `locator(sel)` and `getByRole(role, {name})`, `getByText(text)`, `getByLabel(text)`, `getByPlaceholder(text)` returning a `LiteLocator` with `click, fill, press, textContent, innerText, inputValue, count, nth, first, last, isVisible, waitFor, ariaSnapshot, all, locator`. Locators auto-wait (poll) up to the action timeout like Playwright.
 - `page.locator('body').ariaSnapshot()` works (lite snapshot format, YAML-like lines `- role "name"`).
 - Anything else on `page` throws `buu lite: <method> is not supported in <browser>; supported: ...`. `context` and `browser` are `null` in lite mode, with the same message on access if feasible.
-- `handoff()` reuses the existing marker/card path. Check that it uses only `scripting` + `tabs`; replace any CDP use in lite mode.
+- `handoff()` uses the session-owned `LitePage.tabId` for lite and reuses the isolated card, toolbar, reveal and timeout path.
 - `buu cdp-url` fails in lite mode with a clear message.
 
 ### 5. Docs and skill
@@ -63,17 +65,76 @@ CDP emulation. Trusted input events. Iframes. Network interception. Downloads. M
 
 ## Acceptance tests
 
-Unit (no browser): lite selector engine and ops on a jsdom-free fixture (run the page function in Node with a tiny fake DOM only if cheap; otherwise test the kernel → RPC mapping with a fake extension). Existing tests stay green (`npm test` or the repo's test command).
+Run `npm run typecheck && npm test` for selector and operation tests, kernel-to-RPC coverage, install origin merging, and legacy CDP defaulting. The existing browser e2e runs on **Chrome for Testing** when installed.
 
-Live in Search (the integrator runs these; the worker may run them read-only if Search is connected):
-1. `buu install && buu doctor` green; manifest has both IDs.
-2. `buu status` shows `search ... lite`.
-3. `buu js "await page.goto('https://example.com'); return await page.title()"` → `"Example Domain"`.
-4. `buu js "print(await page.locator('body').ariaSnapshot())"` prints a role tree.
-5. `buu claim <id>` of a visible tab, then `await shot()` writes a PNG of that tab.
-6. Click + fill on a test page (e.g. `https://httpbin.org/forms/post`): fill a field, read it back with `inputValue`.
-7. `buu end` closes session tabs and leaves claimed tabs open.
-8. Chrome/Dia unchanged: the existing e2e test passes.
+### Live Search checks
+
+From the repo root, load or refresh the unpacked extension in Search so the processed worker includes the changes. Let Search reconnect its native host after installing.
+
+```sh
+buu install
+node --input-type=module -e 'import {readFileSync} from "node:fs"; import {homedir} from "node:os"; import assert from "node:assert/strict"; import {extensionId} from "./cli/ext-id.ts"; import {searchExtensionIds} from "./cli/install.ts"; const ids=searchExtensionIds({enabledOnly:true}); assert.ok(ids.length); const {allowed_origins:origins}=JSON.parse(readFileSync(homedir()+"/Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.agentropy.buu.json","utf8")); for(const id of [extensionId(), ...ids]) assert.ok(origins.includes("chrome-extension://"+id+"/"));'
+buu doctor
+buu_search() { buu --browser search --session webkit-lite-smoke "$@"; }
+buu_search status
+buu_search cdp-url
+buu_search js 'await page.goto("https://example.com"); return await page.title()'
+buu_search js 'print(await page.locator("body").ariaSnapshot())'
+```
+
+Expect a green Search install, `search lite` in status, a CDP-unavailable error, `"Example Domain"`, and a role tree.
+
+Serve two fixture pages in a separate terminal. Keep this process running through the live checks.
+
+```sh
+node --input-type=module - <<'JS'
+import { createServer } from 'node:http';
+createServer((req, res) => {
+  res.setHeader('Content-Type', 'text/html');
+  if (req.url === '/csp') res.setHeader('Content-Security-Policy', "script-src 'nonce-fixture'");
+  res.end(`<!doctype html><title>Buu lite fixture</title>
+    <script nonce="fixture">window.buuWorld = "page main"</script>
+    <label>Customer <input></label>
+    <button onclick="this.textContent='Clicked'">Click me</button>`);
+}).listen(8174, '127.0.0.1');
+JS
+```
+
+```sh
+buu_search js 'await page.goto("http://127.0.0.1:8174/"); return await page.evaluate(() => window.buuWorld)'
+buu_search js 'await page.getByLabel("Customer").fill("Ada"); await page.getByRole("button", {name:"Click me"}).click(); return [await page.inputValue("input"), await page.innerText("button")]'
+buu_search js 'await page.goto("http://127.0.0.1:8174/csp"); return await page.evaluate(() => window.buuWorld)'
+buu_search js 'return await page.innerText("button")'
+```
+
+Expect `"page main"`, `["Ada","Clicked"]`, the CSP error pointing to fixed operations, and `"Click me"`.
+
+Open the plain fixture URL in two user tabs. Leave the second untouched while you lend the first via the toolbar and claim it with the commands below. Observe `ON → RUN → ON` on the claimed tab and the default badge on the second tab. If Search exposes worker stop/start controls, restart just the worker while idle and repeat `status` and `tabs` to confirm that the claim, lent flag and per-tab badge persist. For handoff, click the real Continue button or toolbar while it shows `WAIT`. During the final long call, click the toolbar at `RUN` to take the tab back and verify the call cancels and the badge resets.
+
+```sh
+buu_search tabs
+buu_search claim --lent
+buu_search js 'await page.waitForTimeout(6000)'
+buu_search status
+buu_search tabs
+buu_search js 'await handoff("Click Continue", {timeoutMs: 20000})'
+buu_search js 'await page.waitForTimeout(20000)'
+```
+
+With the same tab visible, claim it again by its ID from `tabs`. Use `shot()` on that tab before and after manually selecting the second tab in the same window. Expect a PNG only when native capture is available and the requested tab is visible. The unavailable or inactive error must leave the active tab unchanged. End the session and verify its agent tabs close while both user tabs stay open.
+
+```sh
+buu_search tabs
+read -r TAB_ID
+buu_search claim "$TAB_ID"
+buu_search js 'await shot()'
+# Select the second tab in Search.
+buu_search js 'await shot()'
+buu_search end
+buu_search tabs
+```
+
+Run `node --test test/e2e.test.ts` with Chrome for Testing installed to verify the Chromium path separately.
 
 ## Build order
 

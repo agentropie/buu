@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { listEntries } from '../host/registry.ts';
+import { supportsCdp } from '../host/capabilities.ts';
 import { pickBrowser, request } from './client.ts';
 import { doctor } from './doctor.ts';
 import { installReport } from './install.ts';
@@ -87,6 +88,7 @@ async function main() {
 
     case 'cdp-url': {
       const e = pickBrowser(flag('browser'));
+      if (!supportsCdp(e)) fail(`lite mode in ${e.browser} has no CDP relay`);
       console.log(`${e.cdpBase}/${session}`);
       return;
     }
@@ -105,7 +107,7 @@ async function main() {
           continue;
         }
         const d = r.data as any;
-        console.log(`${d.browser}  ${d.instanceId}  pid ${d.pid}  ext ${d.extensionVersion}`);
+        console.log(`${d.browser}${supportsCdp(d) ? '' : ' lite'}  ${d.instanceId}  pid ${d.pid}  ext ${d.extensionVersion}`);
         if (!d.sessions.length) console.log('  no sessions');
         for (const s of d.sessions) {
           console.log(`  session ${s.name}  kernel ${s.kernel ? 'running' : 'idle'}  ${s.tabs.length} tab(s)`);

@@ -13,6 +13,8 @@ type Handoff = {
   reject: (e: Error) => void;
 };
 
+const LITE_TAB_REQUESTS = new Set(['lite.tab', 'lite.navigate', 'lite.exec', 'lite.eval', 'lite.screenshot']);
+
 export type Session = {
   name: string;
   tabs: Map<number, { claimed: boolean }>;
@@ -33,6 +35,8 @@ export class Hub {
   chromeVersion = '0.0.0.0';
   userAgent = 'buu';
   relayBase = '';
+  cdp = true;
+  browser = 'unknown';
 
   readonly ext: ExtensionChannel;
   readonly log: Logger;
@@ -145,7 +149,7 @@ export class Hub {
     if (s.kernel && !s.kernel.dead) return s.kernel;
     const k = new Kernel(
       s.name,
-      `${this.relayBase}/${s.name}`,
+      { cdp: this.cdp, cdpUrl: `${this.relayBase}/${s.name}`, browser: this.browser },
       this.log,
       () => {
         if (s.kernel && s.kernel !== k) return; // a newer kernel owns the session now
@@ -166,19 +170,35 @@ export class Hub {
 
   // ----- handoff: the user does a step in a tab -----
 
+  #ownsTab(s: Session, tabId: unknown): tabId is number {
+    return typeof tabId === 'number' && s.tabs.has(tabId) && this.tabToSession.get(tabId) === s.name;
+  }
+
   async #kernelRequest(s: Session, op: string, m: Record<string, unknown>): Promise<unknown> {
+    if (!this.cdp) {
+      if (op === 'lite.pages') return [...s.tabs.keys()].filter((id) => this.#ownsTab(s, id));
+      if (op === 'lite.create') return this.createTab(s);
+      if (LITE_TAB_REQUESTS.has(op)) {
+        if (!this.#ownsTab(s, m.tabId)) throw new Error('buu lite: tab does not belong to this session');
+        return this.ext.call(op, { ...m, session: s.name });
+      }
+    }
     switch (op) {
       case 'handoffBegin': {
         if (s.handoff && !s.handoff.done) throw new Error('handoff: another handoff waits in this session');
-        // Find the tab: the kernel set a marker in the page of the current tab.
         let tabId: number | undefined;
-        for (const id of s.tabs.keys()) {
-          const r = await this.ext
-            .call('cdp', { tabId: id, method: 'Runtime.evaluate', params: { expression: 'window.__buuProbe', returnByValue: true } })
-            .catch(() => null);
-          if (r?.result?.value === m.probe) {
-            tabId = id;
-            break;
+        if (!this.cdp) {
+          if (this.#ownsTab(s, m.tabId)) tabId = m.tabId;
+        } else {
+          // Read the marker the kernel set in the current page.
+          for (const id of s.tabs.keys()) {
+            const r = await this.ext
+              .call('cdp', { tabId: id, method: 'Runtime.evaluate', params: { expression: 'window.__buuProbe', returnByValue: true } })
+              .catch(() => null);
+            if (r?.result?.value === m.probe) {
+              tabId = id;
+              break;
+            }
           }
         }
         if (tabId === undefined) throw new Error('handoff: the current page is not a tab of this session');
@@ -274,7 +294,7 @@ export class Hub {
       s.tookBack = undefined;
       this.#addTab(s, tabId, true);
       await Promise.all([...s.conns].map((c) => c.attachTab(tabId)));
-      const r = await k.call('claim', { url: tab.url }, timeoutMs);
+      const r = await k.call('claim', this.cdp ? { url: tab.url } : { tabId, url: tab.url }, timeoutMs);
       if (!r.ok) throw new Error(r.error);
       return tab as { tabId: number; url: string; title: string };
     });

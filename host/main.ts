@@ -5,6 +5,7 @@ import { createLogger } from './log.ts';
 import { ExtensionChannel } from './ext.ts';
 import { Hub } from './hub.ts';
 import { Relay } from './relay.ts';
+import { supportsCdp } from './capabilities.ts';
 import { startServer } from './server.ts';
 import { removeEntryIfOwned, socketPath, writeEntry, listEntries } from './registry.ts';
 import { unlinkSync } from 'node:fs';
@@ -59,6 +60,8 @@ process.on('SIGINT', () => cleanupAndExit(0));
 try {
   const info = await ext.call('getInfo');
   instanceId = info.instanceId;
+  hub.browser = browser;
+  hub.cdp = supportsCdp(info);
   hub.userAgent = info.userAgent;
   hub.chromeVersion = /Chrome\/([\d.]+)/.exec(info.userAgent)?.[1] ?? '0.0.0.0';
   hub.restore(info.sessions ?? {});
@@ -72,21 +75,24 @@ try {
     }
   }
 
-  const relay = new Relay(hub);
-  await relay.listen();
-  hub.relayBase = relay.base;
+  const relay = hub.cdp ? new Relay(hub) : undefined;
+  if (relay) {
+    await relay.listen();
+    hub.relayBase = relay.base;
+  }
 
   const sock = socketPath(instanceId);
   const describe = () => ({
     instanceId,
     browser,
+    cdp: hub.cdp,
     pid: process.pid,
     extensionVersion: info.extensionVersion,
     userAgent: info.userAgent,
   });
   await startServer(hub, sock, describe);
-  writeEntry({ instanceId, pid: process.pid, browser, socket: sock, cdpBase: relay.base, startedAt: Date.now() });
-  log(`ready, instance=${instanceId}, socket=${sock}, relay port=${relay.port}`);
+  writeEntry({ instanceId, pid: process.pid, browser, socket: sock, cdp: hub.cdp, cdpBase: hub.relayBase, startedAt: Date.now() });
+  log(`ready, instance=${instanceId}, socket=${sock}, ${relay ? `relay port=${relay.port}` : 'lite'}`);
 } catch (e) {
   log('startup failed', e);
   cleanupAndExit(1);

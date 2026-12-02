@@ -4,7 +4,7 @@ import { HOST_NAME, runDir, wrapperPath } from '../host/paths.ts';
 import { listEntries } from '../host/registry.ts';
 import { request } from './client.ts';
 import { extensionId, repoRoot } from './ext-id.ts';
-import { manifestDirs } from './install.ts';
+import { manifestDirs, searchExtensionIds, searchInstalled } from './install.ts';
 
 type Check = { ok: boolean; label: string; fix?: string; note?: boolean };
 
@@ -36,7 +36,12 @@ export async function doctor(userDataDir?: string): Promise<{ text: string; fail
   add(sockLen < 104, `socket path fits the 104-byte limit (${sockLen} bytes)`, 'Set BUU_HOME to a shorter folder.');
 
   const id = extensionId();
-  for (const dir of manifestDirs(userDataDir)) {
+  const searchIds = searchExtensionIds({ enabledOnly: true });
+  if (searchInstalled() && !searchIds.length) {
+    checks.push({ ok: true, note: true, label: 'buu is not loaded in Search' });
+  }
+  const dirs = manifestDirs(userDataDir);
+  for (const dir of dirs) {
     const file = join(dir, `${HOST_NAME}.json`);
     let m: any;
     try {
@@ -51,6 +56,13 @@ export async function doctor(userDataDir?: string): Promise<{ text: string; fail
       'host manifest allows the buu extension id',
       'Run: buu install',
     );
+    if (dir === dirs[0] && searchIds.length) {
+      add(
+        Array.isArray(m.allowed_origins) && searchIds.every((id) => m.allowed_origins.includes(`chrome-extension://${id}/`)),
+        'host manifest allows the Search buu extension IDs',
+        userDataDir ? `Run: buu install --user-data-dir ${userDataDir}` : 'Run: buu install',
+      );
+    }
   }
 
   const { live, stale } = listEntries();

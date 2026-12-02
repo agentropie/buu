@@ -41,6 +41,12 @@ Spec: [docs/spec.md](docs/spec.md). Platform: macOS. Needs Node 24 or newer (dev
 
 To let agents use the skill, link `skill/` into the skills folder of your agent, for example `ln -s "$PWD/skill" ~/.agents/skills/buu`.
 
+## Search (lite mode)
+
+Load `extension/` unpacked in Search, then run `buu install` again to authorize Search's assigned extension ID. Use `buu --browser search js` for navigation, top-frame locators, synthetic clicks and form input, and handoff. Screenshots require native capture support and the target tab to be visible.
+
+Lite has no trusted input, iframe automation, network interception, or CDP URL. `context` and `browser` are null. A page's CSP can block `evaluate()`. See the [lite API and supported waits](docs/spec-webkit-lite.md).
+
 ## Use
 
 ```sh

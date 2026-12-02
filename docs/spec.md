@@ -2,6 +2,10 @@
 
 Status: GO WITH CHANGES from /greenlight review (claude-fable-5-1); changes applied. Platform: macOS, Chromium browsers (Chrome, Dia).
 
+## Lite mode (WebKit)
+
+Search uses a top-frame DOM API through its extension instead of the Chromium CDP relay. See the [WebKit lite spec and live checks](spec-webkit-lite.md).
+
 ## Goal
 
 Any local agent (Pi, Claude Code, Codex, Dar agents, scripts) can drive the user's real browser with one shell command. The browser keeps its profile, cookies, and logged-in sessions.

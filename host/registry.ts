@@ -7,7 +7,8 @@ export type RegistryEntry = {
   pid: number;
   browser: string;
   socket: string;
-  cdpBase: string; // ws://127.0.0.1:<port>/<secret>
+  cdp?: boolean;
+  cdpBase: string; // ws://127.0.0.1:<port>/<secret>, empty in lite
   startedAt: number;
 };
 

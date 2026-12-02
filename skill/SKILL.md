@@ -1,6 +1,6 @@
 ---
 name: buu
-description: Drive the user's real, logged-in Chromium browser (Chrome, Dia) from the shell with the `buu` CLI. Use for e2e checks of a web app, visual review with screenshots, or any task that needs the user's cookies and sessions. Not for headless scraping that needs no login.
+description: Drive the user's real, logged-in browser (Chrome, Dia, Search) from the shell with the `buu` CLI. Use for e2e checks of a web app, visual review with screenshots, or any task that needs the user's cookies and sessions. Not for headless scraping that needs no login.
 ---
 
 # buu
@@ -17,6 +17,12 @@ npm install && npm link && buu install
 ```
 
 Then ask the user to load the `extension/` folder unpacked in `chrome://extensions` (Developer mode). Only the user can do this step. The README has the full steps.
+
+## Search (lite mode)
+
+Select it with `--browser search` when `buu status` shows `search lite`. Use top-frame locators, DOM clicks and fills, navigation with `waitUntil: 'load'` or `'commit'`, and `handoff()`. If page CSP blocks `evaluate()`, use fixed page or locator methods.
+
+Screenshots require native capture support and the target tab to be visible. Lite lacks trusted input, iframe automation, network interception, and CDP. `context` and `browser` are null.
 
 ## Commands
 

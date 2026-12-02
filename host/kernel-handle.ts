@@ -8,7 +8,7 @@ type Pending = { resolve: (r: any) => void; reject: (e: Error) => void };
 export type KernelRequest = (op: string, payload: Record<string, unknown>) => Promise<unknown>;
 type Deadline = { timer: NodeJS.Timeout; at: number; fire: () => void; remaining?: number };
 
-/** Main-thread side of one session kernel (a worker thread running playwright-core). */
+/** Main-thread side of one session kernel worker. */
 export class Kernel {
   #worker: Worker;
   #next = 1;
@@ -17,18 +17,21 @@ export class Kernel {
   dead = false;
   readonly session: string;
 
-  constructor(session: string, cdpUrl: string, log: Logger, onExit: () => void, onRequest: KernelRequest) {
+  constructor(
+    session: string, connection: { cdp: boolean; cdpUrl: string; browser: string },
+    log: Logger, onExit: () => void, onRequest: KernelRequest,
+  ) {
     this.session = session;
     this.#worker = new Worker(new URL('./kernel.ts', import.meta.url), {
-      workerData: { session, cdpUrl },
+      workerData: { session, ...connection },
       stdout: true, // keep worker output off our stdout (native messaging)
       stderr: true,
     });
     this.#worker.stdout.on('data', (d) => log(`kernel ${session} stdout:`, String(d).trimEnd()));
     this.#worker.stderr.on('data', (d) => log(`kernel ${session} stderr:`, String(d).trimEnd()));
-    this.#worker.on('message', (m: { id: number; kreq?: number; op?: string }) => {
-      if (m.kreq !== undefined) {
-        const { kreq, op, ...payload } = m as { kreq: number; op: string };
+    this.#worker.on('message', (m: { id: number } | { kreq: number; op: string; payload: Record<string, unknown> }) => {
+      if ('kreq' in m) {
+        const { kreq, op, payload } = m;
         onRequest(op, payload).then(
           (data) => this.#worker.postMessage({ kres: kreq, ok: true, data }),
           (e) => this.#worker.postMessage({ kres: kreq, ok: false, error: String(e?.message ?? e) }),

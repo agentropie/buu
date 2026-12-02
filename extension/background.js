@@ -3,6 +3,8 @@
 // We send events as {event, ...}.
 
 const HOST = 'dev.agentropy.buu';
+// Search installs this marker before evaluating the worker. Its debugger methods are stubs.
+const cdp = globalThis.__searchShim !== true;
 const BACKOFF_MS = [1000, 2000, 5000, 10000];
 const HEALTHY_MS = 5000; // a port that lived this long counts as a healthy connection
 const GROUP_COLORS = ['blue', 'cyan', 'green', 'orange', 'pink', 'purple', 'yellow', 'red'];
@@ -25,6 +27,8 @@ const lent = new Set();
 const running = new Set();
 // tabId -> { message, session }. A handoff waits for the user in that tab.
 const handoffs = new Map();
+const liteNavigations = new Map();
+const liteCaptureWatchers = new Set();
 let globalColor = '#9a6700';
 
 function log(...args) {
@@ -45,7 +49,7 @@ const ready = (async () => {
   sessions = stored.sessions ?? {};
   for (const id of (await chrome.storage.session.get('lent')).lent ?? []) lent.add(id);
   // After a worker restart, debugger sessions of our tabs stay attached.
-  const targets = await chrome.debugger.getTargets();
+  const targets = cdp ? await chrome.debugger.getTargets() : [];
   const mine = new Set(Object.values(sessions).flatMap((s) => [...s.agent, ...s.claimed]));
   for (const t of targets) {
     if (t.attached && t.tabId !== undefined && mine.has(t.tabId)) {
@@ -219,7 +223,7 @@ function checkUrl(url) {
 }
 
 async function attach(tabId) {
-  if (attached.has(tabId)) return;
+  if (!cdp || attached.has(tabId)) return;
   await chrome.debugger.attach({ tabId }, '1.3');
   attached.add(tabId);
   if (isAgentTab(tabId)) {
@@ -231,6 +235,7 @@ async function attach(tabId) {
 }
 
 async function detach(tabId) {
+  if (!cdp) return;
   attached.delete(tabId);
   used.delete(tabId);
   try {
@@ -238,7 +243,12 @@ async function detach(tabId) {
   } catch {}
 }
 
+async function canGroup() {
+  return cdp || !!(await chrome.permissions?.contains?.({ permissions: ['tabGroups'] }).catch(() => false));
+}
+
 async function addToGroup(name, sess, tabId, windowId) {
+  if (!cdp && !(await canGroup())) return;
   try {
     if (sess.groupId != null) {
       try {
@@ -259,7 +269,7 @@ async function addToGroup(name, sess, tabId, windowId) {
 
 // Keep the session group out of the way. Skip it when the user looks at a tab of the group.
 async function collapseGroup(sess) {
-  if (sess.groupId == null) return;
+  if (sess.groupId == null || (!cdp && !(await canGroup()))) return;
   try {
     const looking = await chrome.tabs.query({ active: true, groupId: sess.groupId });
     if (looking.length) return;
@@ -300,6 +310,7 @@ async function tabDetail(tabId, groupTitles) {
 
 async function groupTitleMap() {
   const m = new Map();
+  if (!cdp && !(await canGroup())) return m;
   try {
     for (const g of await chrome.tabGroups.query({})) m.set(g.id, g.title ?? '');
   } catch {}
@@ -335,6 +346,7 @@ async function takeBack(tabId) {
   await saveLent();
   if (owner) {
     sessions[owner].claimed = sessions[owner].claimed.filter((i) => i !== tabId);
+    if (!cdp) liteNavigations.get(tabId)?.finish(new Error('buu lite: the user took the tab back'));
     await detach(tabId);
     await save();
     send({ event: 'takenBack', tabId, session: owner });
@@ -345,9 +357,15 @@ async function takeBack(tabId) {
 chrome.action.onClicked.addListener((tab) => void onToolbarClick(tab));
 
 // Chrome can reset tab badges on navigation. Apply them again.
-chrome.tabs.onUpdated.addListener((tabId, info) => {
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  if (!cdp) liteNavigations.get(tabId)?.updated(info, tab);
   if (info.status === 'loading' || info.status === 'complete') refreshBadge(tabId);
   if (info.status === 'complete') void showCard(tabId); // a page load removes the card. Show it again.
+});
+
+// WebKit requires native listeners to be installed at worker startup.
+if (!cdp) chrome.tabs.onActivated?.addListener((info) => {
+  for (const watcher of liteCaptureWatchers) watcher(info);
 });
 
 // ---------- handoff ----------
@@ -420,7 +438,9 @@ async function showCard(tabId) {
 async function revealTab(tabId) {
   try {
     const t = await chrome.tabs.get(tabId);
-    if (t.groupId !== undefined && t.groupId !== -1) await chrome.tabGroups.update(t.groupId, { collapsed: false }).catch(() => {});
+    if (t.groupId !== undefined && t.groupId !== -1 && (cdp || await canGroup())) {
+      await chrome.tabGroups.update(t.groupId, { collapsed: false }).catch(() => {});
+    }
     await chrome.tabs.update(tabId, { active: true });
   } catch (e) {
     log('reveal tab failed', e);
@@ -451,15 +471,379 @@ function assertClosable(tabId) {
   if (lent.has(tabId) || claimedBy(tabId)) throw new Error('buu: agents cannot close a lent or claimed tab');
 }
 
+// ---------- lite RPC ----------
+
+function assertLiteOwner(session, tabId) {
+  if (cdp) throw new Error('buu lite: this browser uses CDP');
+  if (typeof session !== 'string' || !Number.isInteger(tabId) || sessionOf(tabId) !== session) {
+    throw new Error('buu lite: tab does not belong to this session');
+  }
+}
+
+function liteTabInfo(tab) {
+  return { url: tab.url ?? tab.pendingUrl ?? '', title: tab.title ?? '', status: tab.status };
+}
+
+async function liteNavigate({ session, tabId, url, action = 'goto', waitUntil = 'load', timeout = 30000 }) {
+  assertLiteOwner(session, tabId);
+  if (!['load', 'commit'].includes(waitUntil)) throw new Error('buu lite: navigation waitUntil supports load and commit');
+  if (!['goto', 'reload', 'goBack'].includes(action)) throw new Error('buu lite: unknown navigation action');
+  const before = await chrome.tabs.get(tabId);
+  const target = action === 'goto' ? new URL(url, before.url).href : undefined;
+  checkUrl(target);
+  if (target && /^javascript:/i.test(target)) throw new Error('buu lite: use evaluate() to run page JavaScript');
+  const withoutHash = (href) => href?.split('#')[0];
+  const hashChange = target && target !== before.url && withoutHash(target) === withoutHash(before.url);
+
+  return new Promise((resolve, reject) => {
+    liteNavigations.get(tabId)?.finish(new Error('buu lite: navigation superseded'));
+    let matched = false;
+    let finished = false;
+    const finish = (error, tab) => {
+      finished = true;
+      liteNavigations.delete(tabId);
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(liteTabInfo(tab));
+    };
+    const updated = (info, tab) => {
+      const href = info.url || tab.url;
+      if (info.status === 'loading') {
+        matched ||= target ? [href, tab.pendingUrl].includes(target) : true;
+        if (matched && waitUntil === 'commit' && href && href !== before.url && href === tab.url) finish(null, tab);
+      } else if (info.url && info.url !== before.url && (matched || !target || info.url === target)) {
+        matched = true;
+        const sameDocument = withoutHash(info.url) === withoutHash(before.url);
+        if (waitUntil === 'commit' || (sameDocument && tab.status !== 'loading')) finish(null, tab);
+      }
+      const newUrl = href && href !== before.url;
+      if (!finished && info.status === 'complete' &&
+          (matched ? !target || target === before.url || newUrl : target && href === target && newUrl)) {
+        finish(null, tab);
+      }
+    };
+    const timer = setTimeout(() => finish(new Error(`buu lite: navigation timed out after ${timeout} ms`)), timeout);
+    liteNavigations.set(tabId, { finish, updated });
+    void (async () => {
+      assertLiteOwner(session, tabId);
+      if (action === 'reload') await chrome.tabs.reload(tabId);
+      else if (action === 'goBack') {
+        if (chrome.tabs.goBack) await chrome.tabs.goBack(tabId);
+        else {
+          await runLiteScript(tabId, 'MAIN', liteOperation, ['back', {}]);
+        }
+      } else {
+        const tab = await chrome.tabs.update(tabId, { url: target });
+        if (!finished && hashChange && tab.url === target && tab.status === 'complete') finish(null, tab);
+      }
+    })().catch((error) => { if (!finished) finish(error); });
+  });
+}
+
+async function runLiteScript(tabId, world, func, args) {
+  if (world !== 'MAIN' && world !== 'ISOLATED') throw new Error('buu lite: invalid script world');
+  const [entry] = await chrome.scripting.executeScript({ target: { tabId }, world, func, args });
+  if (entry?.error) throw new Error(String(entry.error?.message ?? entry.error));
+  if (!entry?.result) throw new Error('buu lite: script did not return a result from the top frame');
+  if (!entry.result.ok) throw new Error(entry.result.error);
+  return entry.result;
+}
+
+// WebKit serializes func by itself. Everything used by the injected functions lives inside them.
+async function liteEvaluate(source, isFunction, hasArg, arg) {
+  try {
+    const value = await (0, eval)(isFunction ? `(${source})` : source);
+    return { ok: true, value: isFunction ? await value(hasArg ? arg : undefined) : value };
+  } catch (e) {
+    const message = String(e?.message ?? e);
+    if (/unsafe-eval|content security policy|code generation.*disallowed/i.test(message)) {
+      return { ok: false, error: 'buu lite: page CSP blocked evaluate(); use fixed page or locator operations' };
+    }
+    return { ok: false, error: message };
+  }
+}
+
+function liteOperation(op, args) {
+  const clean = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+  const matches = (actual, expected, exact) => exact ? clean(actual) === clean(expected) : clean(actual).toLowerCase().includes(clean(expected).toLowerCase());
+  const text = (el) => clean(el.textContent);
+  const labels = (el) => Array.from(el.labels ?? [], text).join(' ');
+  const label = (el) => clean(clean(el.getAttribute('aria-labelledby')).split(' ')
+    .map((id) => document.getElementById(id)?.textContent).join(' ')) || el.getAttribute('aria-label') || labels(el);
+  const name = (el) => label(el) || el.getAttribute('alt') ||
+    (el.localName === 'input' && ['button', 'submit', 'reset'].includes(el.type) ? el.value || (el.type === 'submit' ? 'Submit' : '') : '') || text(el);
+  const roles = {
+    article: 'article', aside: 'complementary', button: 'button', dialog: 'dialog', fieldset: 'group',
+    footer: 'contentinfo', header: 'banner', img: 'img', li: 'listitem', main: 'main', nav: 'navigation',
+    ol: 'list', option: 'option', p: 'paragraph', progress: 'progressbar', summary: 'button', table: 'table',
+    tbody: 'rowgroup', td: 'cell', th: 'columnheader', thead: 'rowgroup', tr: 'row', textarea: 'textbox', ul: 'list',
+  };
+  const role = (el) => {
+    const explicit = clean(el.getAttribute('role')).split(' ')[0];
+    if (explicit) return explicit;
+    const tag = el.localName;
+    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'a' && el.hasAttribute('href')) return 'link';
+    if (tag === 'select') return el.multiple || el.size > 1 ? 'listbox' : 'combobox';
+    if (tag === 'input') {
+      return ({
+        button: 'button', submit: 'button', reset: 'button', image: 'button', checkbox: 'checkbox',
+        radio: 'radio', range: 'slider', number: 'spinbutton', search: 'searchbox',
+        text: 'textbox', email: 'textbox', tel: 'textbox', url: 'textbox',
+      })[el.type];
+    }
+    return roles[tag];
+  };
+  const visible = (el) => {
+    if (!el) return false;
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return style.visibility === 'visible' && rect.width > 0 && rect.height > 0;
+  };
+  const disabled = (el) => el.matches(':disabled') || !!el.closest('[aria-disabled="true"]');
+  const find = (root, selector) => {
+    let { kind, value, name: expected, exact } = selector;
+    if (kind === 'css' && value.startsWith('text=')) {
+      kind = 'text';
+      value = value.slice(5);
+      if (value.startsWith('"') && value.endsWith('"')) { value = JSON.parse(value); exact = true; }
+    } else if (kind === 'css' && value.startsWith('role=')) {
+      const match = /^role=([\w-]+)(?:\[name=("(?:[^"\\]|\\.)*")\])?$/.exec(value);
+      if (!match) throw new Error(`buu lite: invalid role selector ${value}`);
+      kind = 'role';
+      value = match[1];
+      expected = match[2] && JSON.parse(match[2]);
+      exact = true;
+    }
+    if (kind === 'css') return Array.from(root.querySelectorAll(value));
+    const elements = Array.from(root.querySelectorAll('*'));
+    switch (kind) {
+      case 'role':
+        return elements.filter((el) => role(el) === value && visible(el) &&
+          !el.closest('[aria-hidden="true"]') && (expected === undefined || matches(name(el), expected, exact)));
+      case 'text': {
+        const hits = elements.filter((el) => !el.closest('script, style, noscript, template') && matches(text(el), value, exact));
+        const parents = new Set();
+        for (const el of hits) {
+          for (let parent = el.parentElement; parent && parent !== root && !parents.has(parent); parent = parent.parentElement) parents.add(parent);
+        }
+        return hits.filter((el) => !parents.has(el));
+      }
+      case 'label':
+        return elements.filter((el) => {
+          const accessibleLabel = label(el);
+          return accessibleLabel && matches(accessibleLabel, value, exact);
+        });
+      case 'placeholder':
+        return elements.filter((el) => el.hasAttribute('placeholder') && matches(el.getAttribute('placeholder'), value, exact));
+      default: throw new Error(`buu lite: unknown selector kind ${kind}`);
+    }
+  };
+  const signal = (el) => {
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const snapshot = (root) => {
+    const lines = [];
+    function visit(el, depth) {
+      if (lines.length >= 100 || depth >= 20 || el.closest('[aria-hidden="true"], script, style, template, noscript')) return;
+      const r = role(el);
+      const own = clean(Array.from(el.childNodes).filter((node) => node.nodeType === 3).map((node) => node.textContent).join(' '));
+      if (visible(el) && (r || own)) {
+        const label = (r && !['article', 'main', 'navigation', 'list', 'table', 'rowgroup', 'row'].includes(r) ? name(el) : own).slice(0, 160);
+        lines.push(`${'  '.repeat(depth)}- ${r || 'text'}${label ? ' ' + JSON.stringify(label) : ''}`);
+        depth++;
+        if (['button', 'link', 'heading', 'option'].includes(r)) return;
+      }
+      for (const child of el.children) visit(child, depth);
+    }
+    visit(root, 0);
+    return lines.join('\n');
+  };
+
+  try {
+    if (op === 'back') { history.back(); return { ok: true }; }
+    if (op === 'content') return { ok: true, value: document.documentElement.outerHTML };
+    if (op === 'text') return { ok: true, value: document.body?.innerText ?? '' };
+    if (op === 'ready') return { ok: true, value: document.readyState !== 'loading' };
+
+    let selected = [document];
+    for (const selector of args.selectors ?? []) {
+      selected = [...new Set(selected.flatMap((root) => find(root, selector)))];
+      for (const index of selector.indices ?? []) {
+        const match = selected.at(index);
+        selected = match ? [match] : [];
+      }
+    }
+    const el = args.selectors?.length ? selected[0] : document.body;
+    if (op === 'query' && args.field === 'count') return { ok: true, value: selected.length };
+    if (op === 'query' && args.field === 'visible') return { ok: true, value: visible(el) };
+    if (op === 'waitFor') {
+      const states = { attached: !!el, detached: !el, visible: visible(el), hidden: !visible(el) };
+      if (!Object.hasOwn(states, args.state)) throw new Error(`buu lite: unsupported selector state ${args.state}`);
+      return { ok: true, value: states[args.state] };
+    }
+    if (!el) return { ok: true, retry: 'element is missing' };
+    if (args.strict && selected.length > 1) throw new Error(`buu lite: selector matched ${selected.length} elements; use first(), last() or nth()`);
+    if (op === 'query') {
+      const fields = {
+        textContent: () => el.textContent, innerText: () => el.innerText,
+        value: () => {
+          if (!['input', 'textarea', 'select'].includes(el.localName)) throw new Error('buu lite: inputValue requires an input, textarea or select');
+          return el.value;
+        },
+        attribute: () => el.getAttribute(args.name),
+        boundingBox: () => {
+          if (!visible(el)) return null;
+          const { x, y, width, height } = el.getBoundingClientRect();
+          return { x, y, width, height };
+        },
+      };
+      if (!Object.hasOwn(fields, args.field)) throw new Error(`buu lite: unknown query field ${args.field}`);
+      return { ok: true, value: fields[args.field]() };
+    }
+    if (op === 'snapshot') return { ok: true, value: snapshot(el) };
+    if (!visible(el)) return { ok: true, retry: 'element is hidden' };
+    if (op !== 'scroll' && disabled(el)) return { ok: true, retry: 'element is disabled' };
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+    switch (op) {
+      case 'scroll': break;
+      case 'click':
+        // Native DOM activation sends one untrusted click and runs default actions such as toggling.
+        if (typeof el.click === 'function') el.click();
+        else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+        break;
+      case 'fill': {
+        if (el.readOnly) return { ok: true, retry: 'element is read-only' };
+        el.focus();
+        const proto = el.localName === 'input' ? HTMLInputElement.prototype
+          : el.localName === 'textarea' ? HTMLTextAreaElement.prototype : null;
+        if (proto && !['button', 'reset', 'submit', 'image', 'file', 'hidden', 'checkbox', 'radio'].includes(el.type)) {
+          Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, args.value);
+        } else if (el.isContentEditable) el.textContent = args.value;
+        else throw new Error('buu lite: fill requires an editable input, textarea or contenteditable element');
+        signal(el);
+        break;
+      }
+      case 'press': {
+        el.focus();
+        const active = document.activeElement ?? el;
+        const keys = args.key === '+' ? ['+'] : args.key.split('+');
+        const key = keys.pop();
+        const options = { key, bubbles: true, cancelable: true, composed: true, altKey: keys.includes('Alt'),
+          ctrlKey: keys.includes('Control'), metaKey: keys.includes('Meta'), shiftKey: keys.includes('Shift') };
+        const form = active.form;
+        let submitted = false;
+        const mark = () => { submitted = true; };
+        form?.addEventListener('submit', mark, true);
+        try {
+          const down = active.dispatchEvent(new KeyboardEvent('keydown', options));
+          const typed = down && active.dispatchEvent(new KeyboardEvent('keypress', options));
+          const up = active.dispatchEvent(new KeyboardEvent('keyup', options));
+          if (typed && up && key === 'Enter' && !keys.length && !submitted &&
+              (active.localName === 'input' || active.type === 'submit')) form?.requestSubmit();
+        } finally {
+          form?.removeEventListener('submit', mark, true);
+        }
+        break;
+      }
+      case 'select': {
+        if (el.localName !== 'select') throw new Error('buu lite: selectOption requires a select element');
+        const options = Array.from(el.options);
+        const wanted = args.value === null ? [] : Array.isArray(args.value) ? args.value : [args.value];
+        const found = wanted.map((value) => options.find((option, index) => {
+          if (disabled(option)) return false;
+          if (typeof value === 'string') return option.value === value || option.label === value;
+          return (value.value === undefined || option.value === value.value) &&
+            (value.label === undefined || option.label === value.label) && (value.index === undefined || index === value.index);
+        }));
+        if (found.some((option) => !option)) return { ok: true, retry: 'select option is missing or disabled' };
+        el.selectedIndex = -1;
+        for (const option of el.multiple ? found : found.slice(0, 1)) option.selected = true;
+        signal(el);
+        return { ok: true, value: Array.from(el.selectedOptions, (option) => option.value) };
+      }
+      case 'check':
+        if (el.localName !== 'input' || !['checkbox', 'radio'].includes(el.type)) throw new Error('buu lite: check requires a checkbox or radio');
+        if (!el.checked) el.click();
+        if (!el.checked) throw new Error('buu lite: click did not check the element');
+        break;
+      default: throw new Error(`buu lite: unknown operation ${op}`);
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+}
+
+async function liteScreenshot({ session, tabId }) {
+  assertLiteOwner(session, tabId);
+  const tabs = chrome.tabs;
+  if (typeof tabs.captureVisibleTab !== 'function') throw new Error('buu lite: tabs.captureVisibleTab is unavailable in Search');
+  if (!tabs.onActivated) throw new Error('buu lite: Search cannot monitor active tab changes during capture');
+  const { windowId } = await tabs.get(tabId);
+  const visibleError = 'buu lite: screenshot needs the tab to be visible; use handoff() or claim the visible tab';
+  let switched = false;
+  const activated = (info) => { if (info.windowId === windowId && info.tabId !== tabId) switched = true; };
+  const isActive = async () => (await tabs.query({ windowId, active: true }))[0]?.id === tabId;
+  liteCaptureWatchers.add(activated);
+  try {
+    if (!(await isActive()) || switched) throw new Error(visibleError);
+    assertLiteOwner(session, tabId);
+    const png = await tabs.captureVisibleTab(windowId, { format: 'png' });
+    if (!(await isActive()) || switched) throw new Error(visibleError);
+    assertLiteOwner(session, tabId);
+    return png;
+  } finally {
+    liteCaptureWatchers.delete(activated);
+  }
+}
+
 // ---------- RPC ----------
 
 const rpc = {
+  async 'lite.tab'({ session, tabId }) {
+    assertLiteOwner(session, tabId);
+    const tab = await chrome.tabs.get(tabId);
+    assertLiteOwner(session, tabId);
+    return liteTabInfo(tab);
+  },
+
+  'lite.navigate': liteNavigate,
+
+  async 'lite.exec'({ session, tabId, op, args = {}, world = 'ISOLATED', timeout = 0 }) {
+    if (!['query', 'click', 'fill', 'press', 'select', 'check', 'scroll', 'content', 'text', 'ready', 'snapshot', 'waitFor'].includes(op)) {
+      throw new Error(`buu lite: unknown operation ${op}`);
+    }
+    const deadline = Date.now() + timeout;
+    for (;;) {
+      assertLiteOwner(session, tabId);
+      const { value, retry } = await runLiteScript(tabId, world, liteOperation, [op, args]);
+      assertLiteOwner(session, tabId);
+      if (!retry && (op !== 'waitFor' || value)) return value;
+      if (Date.now() >= deadline) {
+        throw new Error(`buu lite: ${op} timed out after ${timeout} ms (${retry ?? `expected selector state ${args.state}`})`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  },
+
+  async 'lite.eval'({ session, tabId, source, isFunction = false, hasArg = false, arg = null }) {
+    assertLiteOwner(session, tabId);
+    const { value } = await runLiteScript(tabId, 'MAIN', liteEvaluate, [source, isFunction, hasArg, arg]);
+    assertLiteOwner(session, tabId);
+    return { value };
+  },
+
+  'lite.screenshot': liteScreenshot,
+
   async getInfo() {
     const brands = navigator.userAgentData?.brands?.map((b) => `${b.brand} ${b.version}`) ?? [];
     return {
       instanceId,
       extensionVersion: chrome.runtime.getManifest().version,
       userAgent: navigator.userAgent,
+      cdp,
       brands,
       sessions: Object.fromEntries(
         Object.entries(sessions).map(([n, s]) => [n, { agent: s.agent, claimed: s.claimed }]),
@@ -523,7 +907,7 @@ const rpc = {
     }
     await save();
     try {
-      await attach(tab.id);
+      if (cdp) await attach(tab.id);
     } catch (e) {
       sess.agent = sess.agent.filter((i) => i !== tab.id);
       await save();
@@ -542,7 +926,7 @@ const rpc = {
     checkUrl(tab.url ?? tab.pendingUrl);
     const owner = sessionOf(tabId);
     if (owner) throw new Error(`tab ${tabId} already belongs to session "${owner}"`);
-    await attach(tabId);
+    if (cdp) await attach(tabId);
     ensureSession(session).claimed.push(tabId);
     await save();
     refreshBadge(tabId);
@@ -559,6 +943,7 @@ const rpc = {
   },
 
   async handoffBegin({ session, tabId, message }) {
+    if (!cdp) assertLiteOwner(session, tabId);
     if (handoffs.has(tabId)) throw new Error(`a handoff already waits in tab ${tabId}`);
     handoffs.set(tabId, { message, session });
     refreshBadge(tabId);
@@ -608,6 +993,7 @@ const rpc = {
   },
 
   async cdp({ tabId, sessionId, method, params }) {
+    if (!cdp) throw new Error('buu lite: CDP is unavailable in Search');
     if (!attached.has(tabId)) await attach(tabId); // re-attach after the user clicked Cancel
     if (method !== 'Target.getTargetInfo') used.add(tabId);
     const target = sessionId ? { tabId, sessionId } : { tabId };
@@ -626,6 +1012,7 @@ const rpc = {
 
   // A real mouse click on the Continue button. It goes through Chrome input, as a user click does.
   async 'test.cardClick'({ tabId }) {
+    if (!cdp) throw new Error('buu lite: use the real Continue or toolbar button');
     const info = await inCardWorld(tabId, cardInfo);
     if (!info) throw new Error('no card in this tab');
     const x = info.rect.x + info.rect.width / 2;
@@ -647,7 +1034,7 @@ const rpc = {
 
   async 'test.tabs'() {
     const tabs = await chrome.tabs.query({});
-    const groups = await chrome.tabGroups.query({}).catch(() => []);
+    const groups = cdp || await canGroup() ? await chrome.tabGroups.query({}).catch(() => []) : [];
     return {
       tabs: tabs.map((t) => ({ id: t.id, active: t.active, windowId: t.windowId, groupId: t.groupId, url: t.url ?? '' })),
       groups: groups.map((g) => ({ id: g.id, title: g.title, collapsed: g.collapsed })),
@@ -661,7 +1048,7 @@ const rpc = {
     for (const id of sess.agent) {
       if (keep.includes(id)) {
         await detach(id);
-        await chrome.tabs.ungroup(id).catch(() => {});
+        if (cdp || await canGroup()) await chrome.tabs.ungroup(id).catch(() => {});
         result.kept.push(id);
       } else {
         await detach(id);
@@ -687,7 +1074,7 @@ const rpc = {
 const recentOpens = []; // { session, at, url }
 const creating = new Set(); // tabs.create calls in flight. Their onCreated can arrive before the tab id is known.
 
-chrome.debugger.onEvent.addListener((source, method, params) => {
+if (cdp) chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId === undefined || !sessionOf(source.tabId)) return;
   if (method === 'Page.windowOpen' && !source.sessionId) {
     recentOpens.push({ session: sessionOf(source.tabId), at: Date.now(), url: params?.url });
@@ -695,7 +1082,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   send({ event: 'cdp', tabId: source.tabId, sessionId: source.sessionId, method, params });
 });
 
-chrome.debugger.onDetach.addListener((source, reason) => {
+if (cdp) chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
   attached.delete(source.tabId);
   used.delete(source.tabId);
@@ -703,6 +1090,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  if (!cdp) liteNavigations.get(tabId)?.finish(new Error('buu lite: tab closed during navigation'));
   attached.delete(tabId);
   used.delete(tabId);
   if (lent.delete(tabId)) await saveLent();
@@ -727,14 +1115,15 @@ chrome.tabs.onCreated.addListener(async (tab) => {
     while (recentOpens.length && Date.now() - recentOpens[0].at > 3000) recentOpens.shift();
     return recentOpens.shift();
   };
-  let open = freshOpen();
+  let open = cdp ? freshOpen() : undefined;
   // Page.windowOpen can arrive after onCreated. Wait a short time when the tab has an opener.
-  for (let i = 0; !open && tab.openerTabId !== undefined && i < 10; i++) {
+  for (let i = 0; cdp && !open && tab.openerTabId !== undefined && i < 10; i++) {
     await new Promise((r) => setTimeout(r, 50));
     open = freshOpen();
   }
   if (sessionOf(tab.id)) return;
-  const name = open?.session ?? (tab.openerTabId !== undefined ? sessionOf(tab.openerTabId) : undefined);
+  const hasOpener = cdp ? tab.openerTabId !== undefined : Number.isInteger(tab.openerTabId) && tab.openerTabId !== tab.id;
+  const name = open?.session ?? (hasOpener ? sessionOf(tab.openerTabId) : undefined);
   log(`onCreated tab ${tab.id} opener=${tab.openerTabId} windowOpen=${open?.session} -> session ${name}`);
   if (!name) return;
   const sess = sessions[name];
@@ -742,7 +1131,7 @@ chrome.tabs.onCreated.addListener(async (tab) => {
     checkUrl(tab.url ?? tab.pendingUrl);
     sess.agent.push(tab.id);
     await save();
-    await attach(tab.id);
+    if (cdp) await attach(tab.id);
     await addToGroup(name, sess, tab.id, tab.windowId);
     await collapseGroup(sess);
     send({ event: 'tabCreated', session: name, tabId: tab.id });
