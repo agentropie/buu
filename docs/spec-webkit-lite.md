@@ -167,3 +167,8 @@ Second review (BLOCK) found three narrow races. We accept them for now (satisfic
 - `goto()`: a URL-less `loading` event followed by an unrelated navigation can resolve with the other URL. `goto` returns the final URL; check `page.url()` when it matters.
 - Cancellation: one action already queued in Search can still run after `lite.cancel` is acknowledged.
 - Screenshot: an activation callback that arrives after the 150 ms settle can let another tab's PNG through. Capture only tabs the user is not switching.
+
+## Live results in Search (2026-12-02)
+
+Pass: install keeps both IDs, `status` shows `lite`, `goto`/`title`, `state` across calls, `fill`, `getByLabel().check()`, `getByRole().count()/click()` (form submit navigates, `page.url()` updated), MAIN-world `evaluate` (WebKit: `window.chrome` undefined), CSP-blocked `evaluate` gives the clear error, `shot()` on a hidden tab gives the clear error, `claim` + `shot()` on the visible tab writes a PNG, `innerText`, `end` keeps the claimed tab.
+Gaps: the lite `ariaSnapshot` is thin on plain pages (example.com shows only the link, no heading or text); `locator().isChecked()` is missing. Not tested live: toolbar handoff, two-tab badges.
