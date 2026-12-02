@@ -5,7 +5,7 @@ import { inspect } from 'node:util';
 import { parentPort, workerData } from 'node:worker_threads';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { supportsCdp } from './capabilities.ts';
-import { LitePage } from './lite.ts';
+import { LitePage, updateLiteUrl } from './lite.ts';
 import { shotsDir } from './paths.ts';
 
 const { session, cdpUrl, browser: browserName } = workerData as { session: string; cdpUrl: string; browser: string };
@@ -217,6 +217,10 @@ async function claim(url: string) {
 }
 
 parentPort!.on('message', async (m: { id: number; op: string; code?: string; url?: string; tabId?: number; timeoutMs?: number; kres?: number; ok?: boolean; error?: string; data?: unknown }) => {
+  if (m.op === 'lite.url') {
+    litePages.get(m.tabId!)?.[updateLiteUrl](m.url!);
+    return;
+  }
   if (m.kres !== undefined) {
     const p = hostPending.get(m.kres);
     hostPending.delete(m.kres);

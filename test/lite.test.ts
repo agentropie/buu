@@ -23,7 +23,7 @@ class BrowserEvent<Args extends unknown[]> {
 type Tab = { id: number; windowId: number; active: boolean; url: string; title: string; status: string; pendingUrl?: string; openerTabId?: number };
 type Injection = { target: { tabId: number }; world: string; func: (...args: any[]) => unknown; args: unknown[] };
 
-function fakeSearch() {
+function fakeSearch(beforeScript?: (injection: Injection) => void | Promise<void>) {
   const local: Record<string, unknown> = {};
   const session: Record<string, unknown> = {};
   const area = (data: Record<string, unknown>) => ({
@@ -62,7 +62,7 @@ function fakeSearch() {
     query: async ({ active, windowId }: { active?: boolean; windowId?: number }) =>
       [...fixtures.values()].filter((t) => (active === undefined || active === t.active) && (windowId === undefined || windowId === t.windowId)),
     onCreated: new BrowserEvent<[Tab]>(),
-    onRemoved: new BrowserEvent<[number]>(),
+    onRemoved: new BrowserEvent<[number, { windowId: number; isWindowClosing: boolean }]>(),
     onUpdated: new BrowserEvent<[number, { url?: string; status?: string }, Tab]>(),
     onActivated: new BrowserEvent<[{ windowId: number; tabId: number }]>(),
     create: async ({ url, active, windowId }: { url: string; active: boolean; windowId: number }) => {
@@ -71,8 +71,9 @@ function fakeSearch() {
       return tab;
     },
     remove: async (id: number) => {
+      const { windowId } = fixtures.get(id)!;
       fixtures.delete(id);
-      await tabs.onRemoved.emit(id);
+      await tabs.onRemoved.emit(id, { windowId, isWindowClosing: false });
     },
     update: async (id: number, patch: { url?: string; active?: boolean }) => {
       const tab = fixtures.get(id)!;
@@ -113,6 +114,7 @@ function fakeSearch() {
       scripting: {
         async executeScript(injection: Injection) {
           injections.push(injection);
+          await beforeScript?.(injection);
           const { args, func, target, world } = injection;
           const frame = frames.get(`${target.tabId}:${world}`);
           if (!frame) {
@@ -124,7 +126,7 @@ function fakeSearch() {
         },
       },
     };
-    runInContext(source, createContext({ chrome, __searchShim: true, crypto, navigator, URL, setTimeout, clearTimeout, console: { log() {} } }));
+    runInContext(source, createContext({ chrome, __searchShim: true, AbortController, crypto, navigator, URL, setTimeout, clearTimeout, console: { log() {} } }));
   }
 
   function call(method: string, params: Record<string, unknown> = {}): Promise<any> {
@@ -166,6 +168,7 @@ function fixture() {
     checked = false;
     hidden = false;
     disabled = false;
+    form?: EventTarget & { requestSubmit: (submitter?: Element) => void };
     localName: string;
     attrs: Record<string, string>;
     constructor(localName: string, attrs: Record<string, string> = {}, label = '') {
@@ -195,7 +198,7 @@ function fixture() {
     }
     getBoundingClientRect() { return { x: 1, y: 2, width: this.hidden ? 0 : 20, height: 10 }; }
     scrollIntoView() {}
-    focus() { document.activeElement = this; }
+    focus() { if (['button', 'input', 'a'].includes(this.localName)) document.activeElement = this; }
     click() {
       if (this.type === 'checkbox') this.checked = !this.checked;
       this.dispatchEvent(new Event('click'));
@@ -232,8 +235,10 @@ function fixture() {
     getElementById: (id: string) => html.querySelectorAll(`#${id}`)[0],
     querySelectorAll: (selector: string) => [...(html.matches(selector) ? [html] : []), ...html.querySelectorAll(selector)],
   };
-  const globals = { document, Event, HTMLInputElement: Input, getComputedStyle: () => ({ visibility: 'visible' }) };
-  return { globals, button, input, checkbox };
+  class KeyboardEvent extends Event {}
+  const globals = { document, location: { href: 'https://example.test/' }, Event, KeyboardEvent,
+    HTMLInputElement: Input, getComputedStyle: () => ({ visibility: 'visible' }) };
+  return { globals, main, button, input, checkbox, Element };
 }
 
 test('the CDP field is opt-out for legacy handshakes and registry entries', () => {
@@ -310,21 +315,31 @@ test('lite navigation ignores other tabs and cleans up after completion, failure
   const tab = search.add('https://old.test/');
   await search.call('claimTab', { session: 's', tabId: tab.id });
   const target = 'https://wanted.test/';
+  const redirect = 'https://redirect.test/';
   const params = { session: 's', tabId: tab.id, url: target, timeout: 300 };
   const baseline = search.tabs.onUpdated.listeners.size;
   search.tabs.update = async () => {
     assert.equal(search.tabs.onUpdated.listeners.size, baseline);
     await search.tabs.onUpdated.emit(999, { status: 'complete', url: target }, { ...tab, url: target });
-    await search.tabs.onUpdated.emit(tab.id, { status: 'loading' }, { ...tab, pendingUrl: target });
+    const unrelated = 'https://unrelated.test/';
+    await search.tabs.onUpdated.emit(tab.id, { status: 'loading' }, { ...tab, pendingUrl: unrelated });
+    await search.tabs.onUpdated.emit(tab.id, { status: 'complete' }, { ...tab, url: unrelated });
+    await search.tabs.onUpdated.emit(tab.id, { status: 'loading' }, { ...tab, status: 'loading' });
     await search.tabs.onUpdated.emit(tab.id, { status: 'complete' }, tab);
-    await search.tabs.onUpdated.emit(tab.id, { status: 'complete' }, { ...tab, url: 'https://redirect.test/' });
+    await search.tabs.onUpdated.emit(tab.id, { status: 'complete' }, { ...tab, url: redirect });
     return tab;
   };
-  assert.equal((await search.call('lite.navigate', params)).url, 'https://redirect.test/');
+  assert.equal((await search.call('lite.navigate', params)).url, redirect);
   assert.equal(search.tabs.onUpdated.listeners.size, baseline);
 
-  search.tabs.update = async () => { throw new Error('update failed'); };
-  await assert.rejects(search.call('lite.navigate', params), /update failed/);
+  search.tabs.update = async () => {
+    await search.tabs.onUpdated.emit(tab.id, { status: 'loading', url: target }, { ...tab, url: target, status: 'loading' });
+    await search.tabs.onUpdated.emit(tab.id, { status: 'complete' }, { ...tab, url: target });
+    throw new Error('update failed');
+  };
+  for (const waitUntil of ['load', 'commit']) {
+    await assert.rejects(search.call('lite.navigate', { ...params, waitUntil }), /update failed/);
+  }
   assert.equal(search.tabs.onUpdated.listeners.size, baseline);
   search.tabs.update = () => new Promise(() => {});
   await assert.rejects(search.call('lite.navigate', { ...params, timeout: 15 }), /navigation timed out/);
@@ -332,6 +347,127 @@ test('lite navigation ignores other tabs and cleans up after completion, failure
   search.tabs.update = async () => { await search.tabs.remove(tab.id); return tab; };
   await assert.rejects(search.call('lite.navigate', params), /tab closed/);
   assert.equal(search.tabs.onUpdated.listeners.size, baseline);
+});
+
+test('lite locator polling stops on the call deadline or cancellation with the tab still owned', { timeout: 5000 }, async (t) => {
+  let firstPoll = Promise.withResolvers<void>();
+  const search = fakeSearch(({ args }) => { if (args[0] === 'fill') firstPoll.resolve(); });
+  search.start();
+  const hub = connect(search);
+  hub.cdp = false;
+  t.after(() => hub.shutdown());
+  const tab = search.add('https://example.test/');
+  const dom = fixture();
+  search.frames.set(`${tab.id}:ISOLATED`, createContext(dom.globals));
+  await hub.claim('s', tab.id, 4000);
+
+  const fill = 'await page.fill("#name", "unexpected", { timeout: 5000 })';
+  for (const stop of ['timeout', 'abort']) {
+    dom.main.children = dom.main.children.filter((el) => el !== dom.input);
+    firstPoll = Promise.withResolvers<void>();
+    const abort = new AbortController();
+    const running = hub.runJs('s', fill, stop === 'timeout' ? 350 : 4000, undefined, abort.signal);
+    const stopped = assert.rejects(running, stop === 'timeout' ? /kernel was dropped/ : /kernel exited/);
+    await firstPoll.promise;
+    if (stop === 'abort') abort.abort();
+    await stopped;
+    const polls = search.injections.filter(({ args }) => args[0] === 'fill');
+    assert.equal(typeof polls.at(-1)?.args[2], 'number');
+    dom.main.append(dom.input);
+    const restarted = await hub.runJs('s', 'await page.waitForTimeout(150); return await page.inputValue("#name")', 4000);
+    assert.equal(restarted.output, '""', restarted.error ?? '');
+    assert.equal(search.injections.filter(({ args }) => args[0] === 'fill').length, polls.length);
+    assert.equal(hub.tabToSession.get(tab.id), 's');
+  }
+});
+
+test('lite checks an expired call before polling and before a queued script can act', { timeout: 5000 }, async () => {
+  const queued = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const search = fakeSearch(async ({ args }) => {
+    if (args[0] !== 'click') return;
+    entered.resolve();
+    await queued.promise;
+  });
+  search.start();
+  const tab = search.add('https://example.test/');
+  const dom = fixture();
+  search.frames.set(`${tab.id}:ISOLATED`, createContext(dom.globals));
+  await search.call('claimTab', { session: 's', tabId: tab.id });
+  const params = { session: 's', tabId: tab.id, kernelId: 'kernel', callId: 1, op: 'click',
+    args: { selectors: [{ kind: 'css', value: 'button', indices: [0] }] } };
+  await assert.rejects(search.call('lite.exec', { ...params, deadline: Date.now() - 1 }), /deadline exceeded/);
+  assert.equal(search.injections.length, 0);
+
+  let clicked = false;
+  dom.button.addEventListener('click', () => { clicked = true; });
+  const deadline = Date.now() + 200;
+  const late = assert.rejects(search.call('lite.exec', { ...params, deadline }), /deadline exceeded/);
+  await entered.promise;
+  await new Promise((resolve) => setTimeout(resolve, deadline - Date.now() + 10));
+  queued.resolve();
+  await late;
+  assert.equal(clicked, false);
+});
+
+test('lite Enter requires focus and preserves the submit button', async () => {
+  const search = fakeSearch();
+  search.start();
+  const tab = search.add('https://example.test/');
+  const dom = fixture();
+  const submissions: (InstanceType<typeof dom.Element> | undefined)[] = [];
+  const form = Object.assign(new EventTarget(), {
+    requestSubmit(submitter?: InstanceType<typeof dom.Element>) { submissions.push(submitter); },
+  });
+  dom.input.form = form;
+  dom.button.form = form;
+  dom.button.type = 'submit';
+  dom.input.focus();
+  let inputKeys = 0;
+  dom.input.addEventListener('keydown', () => { inputKeys++; });
+  search.frames.set(`${tab.id}:ISOLATED`, createContext(dom.globals));
+  await search.call('claimTab', { session: 's', tabId: tab.id });
+  const press = (value: string) => search.call('lite.exec', { session: 's', tabId: tab.id, op: 'press',
+    args: { key: 'Enter', selectors: [{ kind: 'css', value }] } });
+  await assert.rejects(press('h1'), /could not focus the target/);
+  assert.equal(inputKeys, 0);
+  assert.deepEqual(submissions, []);
+  await press('button');
+  await press('#name');
+  assert.deepEqual(submissions, [dom.button, undefined]);
+});
+
+test('lite page.url follows a link after waitForSelector and receives committed tab events', async (t) => {
+  const search = fakeSearch();
+  search.start();
+  const hub = connect(search);
+  hub.cdp = false;
+  t.after(() => hub.shutdown());
+  const tab = search.add('https://example.test/');
+  const dom = fixture();
+  const link = new dom.Element('a', { id: 'link' }, 'Open');
+  dom.main.append(link);
+  link.addEventListener('click', () => {
+    tab.url = dom.globals.location.href = 'https://example.test/destination';
+    dom.main.append(new dom.Element('div', { id: 'destination' }));
+  });
+  const pageDriven = new dom.Element('button', { id: 'page-driven' });
+  dom.main.append(pageDriven);
+  pageDriven.addEventListener('click', () => {
+    tab.url = dom.globals.location.href = 'https://example.test/next';
+    void search.tabs.onUpdated.emit(tab.id, { url: tab.url }, { ...tab });
+  });
+  search.frames.set(`${tab.id}:ISOLATED`, createContext(dom.globals));
+  await hub.claim('s', tab.id, 4000);
+  const result = await hub.runJs('s', `
+    await page.click('#link');
+    await page.waitForSelector('#destination');
+    const linked = page.url();
+    await page.click('#page-driven');
+    return [linked, page.url()];
+  `, 4000);
+  assert.equal(result.ok, true, result.error ?? '');
+  assert.deepEqual(JSON.parse(result.output!), ['https://example.test/destination', 'https://example.test/next']);
 });
 
 test('lite screenshots require native capture and an unchanged active tab in its own window', async () => {
@@ -356,13 +492,35 @@ test('lite screenshots require native capture and an unchanged active tab in its
   assert.match(await search.call('lite.screenshot', params), /^data:image\/png/);
 
   const capture = search.tabs.captureVisibleTab;
+  const unrelated = search.add('https://unrelated.test/', false, 3);
   search.tabs.captureVisibleTab = async (...args) => {
-    await search.tabs.update(other.id, { active: true });
-    await search.tabs.update(tab.id, { active: true });
+    await search.tabs.update(unrelated.id, { active: true });
     return capture(...args);
+  };
+  assert.match(await search.call('lite.screenshot', params), /^data:image\/png/);
+  search.tabs.captureVisibleTab = async (...args) => {
+    // Both queries see A. Search delivers the A → B → A callbacks after native capture returns.
+    tab.active = false;
+    other.active = true;
+    const png = await capture(...args);
+    tab.active = true;
+    other.active = false;
+    setTimeout(() => {
+      void search.tabs.onActivated.emit({ windowId: 2, tabId: other.id });
+      void search.tabs.onActivated.emit({ windowId: 2, tabId: tab.id });
+    }, 40);
+    return png;
+  };
+  await assert.rejects(search.call('lite.screenshot', params), /needs the tab to be visible/);
+  search.tabs.captureVisibleTab = async (...args) => {
+    const png = await capture(...args);
+    // A queued removal can be observed while the active-tab snapshot is still stale.
+    setTimeout(() => void search.tabs.onRemoved.emit(tab.id, { windowId: 2, isWindowClosing: false }), 40);
+    return png;
   };
   await assert.rejects(search.call('lite.screenshot', params), /needs the tab to be visible/);
   assert.equal(search.tabs.onActivated.listeners.size, 1);
+  assert.equal(search.tabs.onRemoved.listeners.size, 1);
 });
 
 test('lite lending, badge transitions, handoff and worker restart preserve the right tabs', { timeout: 5000 }, async (t) => {

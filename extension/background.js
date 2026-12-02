@@ -29,6 +29,7 @@ const running = new Set();
 const handoffs = new Map();
 const liteNavigations = new Map();
 const liteCaptureWatchers = new Set();
+const liteRequests = new Set();
 let globalColor = '#9a6700';
 
 function log(...args) {
@@ -157,11 +158,12 @@ function connect() {
       attempt = 0;
       setState('connected');
     }
-    onHostMessage(msg);
+    onHostMessage(msg, p);
   });
   p.onDisconnect.addListener(() => {
     const err = chrome.runtime.lastError?.message;
     if (port === p) port = null;
+    for (const request of liteRequests) request.controller.abort(new Error('buu lite: host disconnected'));
     for (const id of [...handoffs.keys()]) void clearHandoff(id); // nobody waits for the user now
     running.clear(); // no call runs without the host
     for (const s of Object.values(sessions)) for (const id of s.claimed) refreshBadge(id);
@@ -192,16 +194,35 @@ chrome.alarms.onAlarm.addListener((a) => {
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 
-async function onHostMessage(msg) {
+async function onHostMessage(msg, sourcePort) {
   if (msg == null || msg.id === undefined) return;
+  let control;
   try {
     await ready;
     const handler = rpc[msg.method];
     if (!handler) throw new Error(`unknown method ${msg.method}`);
-    const result = await handler(msg.params ?? {});
-    send({ id: msg.id, result: result ?? null });
+    const params = msg.params ?? {};
+    if (!cdp && msg.method.startsWith('lite.') && params.callId !== undefined) {
+      if (port !== sourcePort) return;
+      const controller = new AbortController();
+      control = { session: params.session, kernelId: params.kernelId, callId: params.callId, deadline: params.deadline, controller };
+      liteRequests.add(control);
+    }
+    let result;
+    if (control) {
+      const { signal } = control.controller;
+      const cancelled = new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      result = await Promise.race([handler(params, control), cancelled]);
+    } else {
+      result = await handler(params);
+    }
+    if (!control || port === sourcePort) send({ id: msg.id, result: result ?? null });
   } catch (e) {
-    send({ id: msg.id, error: String(e?.message ?? e) });
+    if (!control || port === sourcePort) send({ id: msg.id, error: String(e?.message ?? e) });
+  } finally {
+    if (control) liteRequests.delete(control);
   }
 }
 
@@ -358,14 +379,19 @@ chrome.action.onClicked.addListener((tab) => void onToolbarClick(tab));
 
 // Chrome can reset tab badges on navigation. Apply them again.
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
-  if (!cdp) liteNavigations.get(tabId)?.updated(info, tab);
+  if (!cdp) {
+    if (tab.url && (info.url || info.status === 'complete') && sessionOf(tabId)) {
+      send({ event: 'lite.url', tabId, url: tab.url });
+    }
+    liteNavigations.get(tabId)?.updated(info, tab);
+  }
   if (info.status === 'loading' || info.status === 'complete') refreshBadge(tabId);
   if (info.status === 'complete') void showCard(tabId); // a page load removes the card. Show it again.
 });
 
 // WebKit requires native listeners to be installed at worker startup.
 if (!cdp) chrome.tabs.onActivated?.addListener((info) => {
-  for (const watcher of liteCaptureWatchers) watcher(info);
+  for (const watcher of liteCaptureWatchers) watcher.activated(info);
 });
 
 // ---------- handoff ----------
@@ -480,15 +506,24 @@ function assertLiteOwner(session, tabId) {
   }
 }
 
-function liteTabInfo(tab) {
-  return { url: tab.url ?? tab.pendingUrl ?? '', title: tab.title ?? '', status: tab.status };
+function assertLiteRequest(session, tabId, control) {
+  control?.controller.signal.throwIfAborted();
+  if (control?.deadline != null && Date.now() >= control.deadline) {
+    throw new Error('buu lite: call deadline exceeded');
+  }
+  assertLiteOwner(session, tabId);
 }
 
-async function liteNavigate({ session, tabId, url, action = 'goto', waitUntil = 'load', timeout = 30000 }) {
-  assertLiteOwner(session, tabId);
+function liteTabInfo(tab) {
+  return { url: tab.url ?? '', title: tab.title ?? '', status: tab.status };
+}
+
+async function liteNavigate({ session, tabId, url, action = 'goto', waitUntil = 'load', timeout = 30000 }, control) {
+  assertLiteRequest(session, tabId, control);
   if (!['load', 'commit'].includes(waitUntil)) throw new Error('buu lite: navigation waitUntil supports load and commit');
   if (!['goto', 'reload', 'goBack'].includes(action)) throw new Error('buu lite: unknown navigation action');
   const before = await chrome.tabs.get(tabId);
+  assertLiteRequest(session, tabId, control);
   const target = action === 'goto' ? new URL(url, before.url).href : undefined;
   checkUrl(target);
   if (target && /^javascript:/i.test(target)) throw new Error('buu lite: use evaluate() to run page JavaScript');
@@ -497,46 +532,68 @@ async function liteNavigate({ session, tabId, url, action = 'goto', waitUntil = 
 
   return new Promise((resolve, reject) => {
     liteNavigations.get(tabId)?.finish(new Error('buu lite: navigation superseded'));
+    const signal = control?.controller.signal;
+    const buffered = [];
+    let accepted = false;
     let matched = false;
     let finished = false;
+    const abort = () => finish(signal.reason);
     const finish = (error, tab) => {
+      if (finished) return;
       finished = true;
       liteNavigations.delete(tabId);
       clearTimeout(timer);
-      if (error) reject(error);
-      else resolve(liteTabInfo(tab));
-    };
-    const updated = (info, tab) => {
-      const href = info.url || tab.url;
-      if (info.status === 'loading') {
-        matched ||= target ? [href, tab.pendingUrl].includes(target) : true;
-        if (matched && waitUntil === 'commit' && href && href !== before.url && href === tab.url) finish(null, tab);
-      } else if (info.url && info.url !== before.url && (matched || !target || info.url === target)) {
-        matched = true;
-        const sameDocument = withoutHash(info.url) === withoutHash(before.url);
-        if (waitUntil === 'commit' || (sameDocument && tab.status !== 'loading')) finish(null, tab);
+      signal?.removeEventListener('abort', abort);
+      buffered.length = 0;
+      try {
+        if (error) throw error;
+        assertLiteRequest(session, tabId, control);
+        resolve(liteTabInfo(tab));
+      } catch (e) {
+        reject(e);
       }
-      const newUrl = href && href !== before.url;
-      if (!finished && info.status === 'complete' &&
-          (matched ? !target || target === before.url || newUrl : target && href === target && newUrl)) {
+    };
+    const check = (info, tab) => {
+      const href = tab.url;
+      const changed = href && href !== before.url;
+      if (info.status === 'loading') {
+        // Search can report loading before it exposes the pending destination.
+        matched ||= !target || !tab.pendingUrl || tab.pendingUrl === target || href === target;
+      }
+      if (changed && info.url && (href === target || (!target && action === 'goBack'))) {
+        matched = true;
+      }
+      if (matched && changed && (waitUntil === 'commit' ||
+          (info.url && withoutHash(href) === withoutHash(before.url) && tab.status !== 'loading'))) {
+        finish(null, tab);
+      } else if (info.status === 'complete' &&
+          (matched ? !target || target === before.url || changed : target && href === target && changed)) {
         finish(null, tab);
       }
     };
     const timer = setTimeout(() => finish(new Error(`buu lite: navigation timed out after ${timeout} ms`)), timeout);
-    liteNavigations.set(tabId, { finish, updated });
+    signal?.addEventListener('abort', abort, { once: true });
+    liteNavigations.set(tabId, { finish, updated(info, tab) {
+      if (accepted) check(info, tab);
+      else buffered.push([{ ...info }, { ...tab }]);
+    } });
     void (async () => {
-      assertLiteOwner(session, tabId);
+      let updatedTab;
       if (action === 'reload') await chrome.tabs.reload(tabId);
       else if (action === 'goBack') {
         if (chrome.tabs.goBack) await chrome.tabs.goBack(tabId);
-        else {
-          await runLiteScript(tabId, 'MAIN', liteOperation, ['back', {}]);
-        }
+        else await runLiteScript(tabId, 'MAIN', liteOperation, ['back', {}, control?.deadline ?? null]);
       } else {
-        const tab = await chrome.tabs.update(tabId, { url: target });
-        if (!finished && hashChange && tab.url === target && tab.status === 'complete') finish(null, tab);
+        updatedTab = await chrome.tabs.update(tabId, { url: target });
       }
-    })().catch((error) => { if (!finished) finish(error); });
+      if (finished) return;
+      accepted = true;
+      for (const [info, tab] of buffered) check(info, tab);
+      buffered.length = 0;
+      if (hashChange && updatedTab?.url === target && updatedTab.status === 'complete') {
+        finish(null, updatedTab);
+      }
+    })().catch((error) => finish(error));
   });
 }
 
@@ -550,8 +607,9 @@ async function runLiteScript(tabId, world, func, args) {
 }
 
 // WebKit serializes func by itself. Everything used by the injected functions lives inside them.
-async function liteEvaluate(source, isFunction, hasArg, arg) {
+async function liteEvaluate(source, isFunction, hasArg, arg, deadline) {
   try {
+    if (deadline != null && Date.now() >= deadline) throw new Error('buu lite: call deadline exceeded');
     const value = await (0, eval)(isFunction ? `(${source})` : source);
     return { ok: true, value: isFunction ? await value(hasArg ? arg : undefined) : value };
   } catch (e) {
@@ -563,7 +621,7 @@ async function liteEvaluate(source, isFunction, hasArg, arg) {
   }
 }
 
-function liteOperation(op, args) {
+function liteOperation(op, args, deadline) {
   const clean = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
   const matches = (actual, expected, exact) => exact ? clean(actual) === clean(expected) : clean(actual).toLowerCase().includes(clean(expected).toLowerCase());
   const text = (el) => clean(el.textContent);
@@ -662,6 +720,7 @@ function liteOperation(op, args) {
   };
 
   try {
+    if (deadline != null && Date.now() >= deadline) throw new Error('buu lite: call deadline exceeded');
     if (op === 'back') { history.back(); return { ok: true }; }
     if (op === 'content') return { ok: true, value: document.documentElement.outerHTML };
     if (op === 'text') return { ok: true, value: document.body?.innerText ?? '' };
@@ -681,7 +740,7 @@ function liteOperation(op, args) {
     if (op === 'waitFor') {
       const states = { attached: !!el, detached: !el, visible: visible(el), hidden: !visible(el) };
       if (!Object.hasOwn(states, args.state)) throw new Error(`buu lite: unsupported selector state ${args.state}`);
-      return { ok: true, value: states[args.state] };
+      return { ok: true, value: states[args.state], url: location.href };
     }
     if (!el) return { ok: true, retry: 'element is missing' };
     if (args.strict && selected.length > 1) throw new Error(`buu lite: selector matched ${selected.length} elements; use first(), last() or nth()`);
@@ -726,22 +785,24 @@ function liteOperation(op, args) {
         break;
       }
       case 'press': {
-        el.focus();
-        const active = document.activeElement ?? el;
+        el.focus?.();
+        if (document.activeElement !== el) throw new Error('buu lite: press could not focus the target element');
         const keys = args.key === '+' ? ['+'] : args.key.split('+');
         const key = keys.pop();
         const options = { key, bubbles: true, cancelable: true, composed: true, altKey: keys.includes('Alt'),
           ctrlKey: keys.includes('Control'), metaKey: keys.includes('Meta'), shiftKey: keys.includes('Shift') };
-        const form = active.form;
+        const form = el.form;
         let submitted = false;
         const mark = () => { submitted = true; };
         form?.addEventListener('submit', mark, true);
         try {
-          const down = active.dispatchEvent(new KeyboardEvent('keydown', options));
-          const typed = down && active.dispatchEvent(new KeyboardEvent('keypress', options));
-          const up = active.dispatchEvent(new KeyboardEvent('keyup', options));
-          if (typed && up && key === 'Enter' && !keys.length && !submitted &&
-              (active.localName === 'input' || active.type === 'submit')) form?.requestSubmit();
+          const down = el.dispatchEvent(new KeyboardEvent('keydown', options));
+          const typed = down && el.dispatchEvent(new KeyboardEvent('keypress', options));
+          const up = el.dispatchEvent(new KeyboardEvent('keyup', options));
+          if (form && typed && up && key === 'Enter' && !keys.length && !submitted) {
+            if (el.type === 'submit' || (el.localName === 'input' && el.type === 'image')) form.requestSubmit(el);
+            else if (el.localName === 'input') form.requestSubmit();
+          }
         } finally {
           form?.removeEventListener('submit', mark, true);
         }
@@ -776,62 +837,87 @@ function liteOperation(op, args) {
   }
 }
 
-async function liteScreenshot({ session, tabId }) {
-  assertLiteOwner(session, tabId);
+async function liteScreenshot({ session, tabId }, control) {
+  assertLiteRequest(session, tabId, control);
   const tabs = chrome.tabs;
   if (typeof tabs.captureVisibleTab !== 'function') throw new Error('buu lite: tabs.captureVisibleTab is unavailable in Search');
   if (!tabs.onActivated) throw new Error('buu lite: Search cannot monitor active tab changes during capture');
   const { windowId } = await tabs.get(tabId);
   const visibleError = 'buu lite: screenshot needs the tab to be visible; use handoff() or claim the visible tab';
   let switched = false;
-  const activated = (info) => { if (info.windowId === windowId && info.tabId !== tabId) switched = true; };
+  const watcher = {
+    activated(info) { if (info.windowId === windowId) switched = true; },
+    removed(id, info) { if (id === tabId || (info?.windowId === windowId && info.isWindowClosing)) switched = true; },
+  };
   const isActive = async () => (await tabs.query({ windowId, active: true }))[0]?.id === tabId;
-  liteCaptureWatchers.add(activated);
+  const signal = control?.controller.signal;
+  const unwatch = () => liteCaptureWatchers.delete(watcher);
+  liteCaptureWatchers.add(watcher);
+  signal?.addEventListener('abort', unwatch, { once: true });
   try {
     if (!(await isActive()) || switched) throw new Error(visibleError);
-    assertLiteOwner(session, tabId);
+    assertLiteRequest(session, tabId, control);
     const png = await tabs.captureVisibleTab(windowId, { format: 'png' });
+    assertLiteRequest(session, tabId, control);
+    await new Promise((resolve) => setTimeout(resolve, 150));
     if (!(await isActive()) || switched) throw new Error(visibleError);
-    assertLiteOwner(session, tabId);
+    assertLiteRequest(session, tabId, control);
     return png;
   } finally {
-    liteCaptureWatchers.delete(activated);
+    unwatch();
+    signal?.removeEventListener('abort', unwatch);
   }
 }
 
 // ---------- RPC ----------
 
 const rpc = {
-  async 'lite.tab'({ session, tabId }) {
-    assertLiteOwner(session, tabId);
+  'lite.cancel'({ session, kernelId }) {
+    for (const request of liteRequests) {
+      if (request.session === session && request.kernelId === kernelId) {
+        request.controller.abort(new Error('buu lite: kernel call cancelled'));
+      }
+    }
+  },
+
+  'lite.deadline'({ session, kernelId, targetCallId, deadline }) {
+    for (const request of liteRequests) {
+      if (request.session === session && request.kernelId === kernelId && request.callId === targetCallId) {
+        request.deadline = deadline;
+      }
+    }
+  },
+
+  async 'lite.tab'({ session, tabId }, control) {
+    assertLiteRequest(session, tabId, control);
     const tab = await chrome.tabs.get(tabId);
-    assertLiteOwner(session, tabId);
+    assertLiteRequest(session, tabId, control);
     return liteTabInfo(tab);
   },
 
   'lite.navigate': liteNavigate,
 
-  async 'lite.exec'({ session, tabId, op, args = {}, world = 'ISOLATED', timeout = 0 }) {
+  async 'lite.exec'({ session, tabId, op, args = {}, world = 'ISOLATED', timeout = 0 }, control) {
     if (!['query', 'click', 'fill', 'press', 'select', 'check', 'scroll', 'content', 'text', 'ready', 'snapshot', 'waitFor'].includes(op)) {
       throw new Error(`buu lite: unknown operation ${op}`);
     }
     const deadline = Date.now() + timeout;
+    let reason;
     for (;;) {
-      assertLiteOwner(session, tabId);
-      const { value, retry } = await runLiteScript(tabId, world, liteOperation, [op, args]);
-      assertLiteOwner(session, tabId);
-      if (!retry && (op !== 'waitFor' || value)) return value;
-      if (Date.now() >= deadline) {
-        throw new Error(`buu lite: ${op} timed out after ${timeout} ms (${retry ?? `expected selector state ${args.state}`})`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      assertLiteRequest(session, tabId, control);
+      if (reason && Date.now() >= deadline) throw new Error(`buu lite: ${op} timed out after ${timeout} ms (${reason})`);
+      const { value, retry, url } = await runLiteScript(tabId, world, liteOperation, [op, args, control?.deadline ?? null]);
+      assertLiteRequest(session, tabId, control);
+      if (!retry && (op !== 'waitFor' || value)) return op === 'waitFor' ? { url } : value;
+      reason = retry ?? `expected selector state ${args.state}`;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(100, deadline - Date.now())));
     }
   },
 
-  async 'lite.eval'({ session, tabId, source, isFunction = false, hasArg = false, arg = null }) {
-    assertLiteOwner(session, tabId);
-    const { value } = await runLiteScript(tabId, 'MAIN', liteEvaluate, [source, isFunction, hasArg, arg]);
-    assertLiteOwner(session, tabId);
+  async 'lite.eval'({ session, tabId, source, isFunction = false, hasArg = false, arg = null }, control) {
+    assertLiteRequest(session, tabId, control);
+    const { value } = await runLiteScript(tabId, 'MAIN', liteEvaluate, [source, isFunction, hasArg, arg, control?.deadline ?? null]);
+    assertLiteRequest(session, tabId, control);
     return { value };
   },
 
@@ -1089,8 +1175,11 @@ if (cdp) chrome.debugger.onDetach.addListener((source, reason) => {
   if (sessionOf(source.tabId)) send({ event: 'detached', tabId: source.tabId, reason });
 });
 
-chrome.tabs.onRemoved.addListener(async (tabId) => {
-  if (!cdp) liteNavigations.get(tabId)?.finish(new Error('buu lite: tab closed during navigation'));
+chrome.tabs.onRemoved.addListener(async (tabId, info) => {
+  if (!cdp) {
+    for (const watcher of liteCaptureWatchers) watcher.removed(tabId, info);
+    liteNavigations.get(tabId)?.finish(new Error('buu lite: tab closed during navigation'));
+  }
   attached.delete(tabId);
   used.delete(tabId);
   if (lent.delete(tabId)) await saveLent();

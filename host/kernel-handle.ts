@@ -6,7 +6,8 @@ export type KernelResult = { ok: true; output: string } | { ok: false; error: st
 type Pending = { resolve: (r: any) => void; reject: (e: Error) => void };
 /** The kernel asks the host to do something (for example a handoff). The answer is `{ ok, error?, data? }`. */
 export type KernelRequest = (op: string, payload: Record<string, unknown>) => Promise<unknown>;
-type Deadline = { timer: NodeJS.Timeout; at: number; fire: () => void; remaining?: number };
+type Deadline = { id: number; timer: NodeJS.Timeout; at: number; fire: () => void; remaining?: number };
+type LiteControl = { stop: () => void; updateDeadline: () => void };
 
 /** Main-thread side of one session kernel worker. */
 export class Kernel {
@@ -14,14 +15,16 @@ export class Kernel {
   #next = 1;
   #pending = new Map<number, Pending>();
   #deadline?: Deadline;
+  #liteControl?: LiteControl;
   dead = false;
   readonly session: string;
 
   constructor(
     session: string, connection: { cdp: boolean; cdpUrl: string; browser: string },
-    log: Logger, onExit: () => void, onRequest: KernelRequest,
+    log: Logger, onExit: () => void, onRequest: KernelRequest, liteControl?: LiteControl,
   ) {
     this.session = session;
+    this.#liteControl = liteControl;
     this.#worker = new Worker(new URL('./kernel.ts', import.meta.url), {
       workerData: { session, ...connection },
       stdout: true, // keep worker output off our stdout (native messaging)
@@ -31,6 +34,7 @@ export class Kernel {
     this.#worker.stderr.on('data', (d) => log(`kernel ${session} stderr:`, String(d).trimEnd()));
     this.#worker.on('message', (m: { id: number } | { kreq: number; op: string; payload: Record<string, unknown> }) => {
       if ('kreq' in m) {
+        if (this.dead) return;
         const { kreq, op, payload } = m;
         onRequest(op, payload).then(
           (data) => this.#worker.postMessage({ kres: kreq, ok: true, data }),
@@ -54,6 +58,7 @@ export class Kernel {
   }
 
   #fail(e: Error) {
+    if (!this.dead) this.#liteControl?.stop();
     this.dead = true;
     for (const p of this.#pending.values()) p.reject(e);
     this.#pending.clear();
@@ -65,6 +70,7 @@ export class Kernel {
     return new Promise((resolve, reject) => {
       const fire = () => {
         this.#pending.delete(id);
+        this.#deadline = undefined;
         this.kill();
         reject(
           new Error(
@@ -76,7 +82,7 @@ export class Kernel {
         clearTimeout(this.#deadline?.timer);
         this.#deadline = undefined;
       };
-      this.#deadline = { timer: setTimeout(fire, timeoutMs), at: Date.now() + timeoutMs, fire };
+      this.#deadline = { id, timer: setTimeout(fire, timeoutMs), at: Date.now() + timeoutMs, fire };
       this.#pending.set(id, {
         resolve: (r) => {
           done();
@@ -91,12 +97,22 @@ export class Kernel {
     });
   }
 
+  get callDeadline() {
+    const d = this.#deadline;
+    return d && { callId: d.id, deadline: d.remaining === undefined ? d.at : null };
+  }
+
+  updateLiteUrl(tabId: number, url: string) {
+    if (!this.dead) this.#worker.postMessage({ op: 'lite.url', tabId, url });
+  }
+
   /** Stop the call timeout clock (a handoff waits for the user). The time left stays. */
   pauseDeadline() {
     const d = this.#deadline;
     if (!d || d.remaining !== undefined) return;
     clearTimeout(d.timer);
     d.remaining = Math.max(d.at - Date.now(), 0);
+    this.#liteControl?.updateDeadline();
   }
 
   resumeDeadline() {
@@ -105,9 +121,11 @@ export class Kernel {
     d.at = Date.now() + d.remaining;
     d.timer = setTimeout(d.fire, d.remaining);
     d.remaining = undefined;
+    this.#liteControl?.updateDeadline();
   }
 
   kill() {
+    if (!this.dead) this.#liteControl?.stop();
     this.dead = true;
     void this.#worker.terminate();
   }

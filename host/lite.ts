@@ -1,6 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 
 export type LiteCall = (op: string, payload: Record<string, unknown>) => Promise<any>;
+export const updateLiteUrl = Symbol('updateLiteUrl');
 type TabInfo = { url: string; title: string; status?: string };
 type Selector = { kind: 'css' | 'role' | 'text' | 'label' | 'placeholder'; value: string; name?: string; exact?: boolean; indices?: number[] };
 type Timeout = { timeout?: number };
@@ -59,9 +60,13 @@ export class LitePage {
     return null; // Lite has no network response object.
   }
 
-  #exec(op: string, args?: Record<string, unknown>, timeout?: number) {
-    return this.#call('lite.exec', { op, args, timeout });
+  async #exec(op: string, args?: Record<string, unknown>, timeout?: number) {
+    const result = await this.#call('lite.exec', { op, args, timeout });
+    if (op === 'waitFor') this.#url = result.url;
+    return result;
   }
+
+  [updateLiteUrl](url: string) { this.#url = url; }
 
   goto(url: string, options: NavigationOptions = {}) { return this.#navigate('goto', options, url); }
   reload(options: NavigationOptions = {}) { return this.#navigate('reload', options); }

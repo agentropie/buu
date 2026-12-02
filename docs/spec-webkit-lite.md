@@ -40,6 +40,7 @@ New methods, used only when `cdp` is false. All existing methods keep working fo
 - Selectors: CSS, plus Playwright-style `text=...`, `role=button[name="..."]` resolved in the page function (simple implementations: role from tag/ARIA role, name from aria-label/text/label/alt).
 - `lite.eval {tabId, source, arg}` → run agent code in the page. Try MAIN world `(0, eval)`; if the page CSP blocks it, return a clear error that says to use the fixed ops. Do not inject `<script>` tags.
 - `lite.screenshot {tabId}` uses native `tabs.captureVisibleTab(windowId, {format: 'png'})` when available. It checks the active tab in the requested tab's window before and after capture and discards results after a tab switch. On an inactive tab it reports `buu lite: screenshot needs the tab to be visible; use handoff() or claim the visible tab`.
+  An A → B → A switch can still evade detection if Search delivers its activation events after the 150 ms settle and final active-tab check.
 - Frames: top frame only in v1 lite.
 - Popups/new tabs join a lite session only when `tabs.onCreated.openerTabId` names a tab owned by that session. Group operations require the `tabGroups` grant.
 

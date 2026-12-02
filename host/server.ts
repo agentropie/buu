@@ -39,16 +39,19 @@ export function startServer(hub: Hub, path: string, info: () => unknown): Promis
       if (!msgs.length) return;
       handled = true;
       const req = msgs[0] as Request;
+      const abort = req.cmd === 'js' && !hub.cdp ? new AbortController() : undefined;
       let answered = false;
       const emit = (e: Event) => {
         if (!sock.destroyed) sock.write(encodeFrame(e));
       };
-      handle(hub, req, info, emit).then(
+      handle(hub, req, info, emit, abort?.signal).then(
         (res) => ((answered = true), sock.end(encodeFrame(res))),
         (e) => ((answered = true), sock.end(encodeFrame({ ok: false, error: String(e?.message ?? e) }))),
       );
       sock.on('close', () => {
-        if (!answered && req.cmd === 'js') hub.abortCall(req.session ?? 'default');
+        if (answered || req.cmd !== 'js') return;
+        if (abort) abort.abort();
+        else hub.abortCall(req.session ?? 'default');
       });
     });
     sock.on('error', () => {});
@@ -62,7 +65,7 @@ export function startServer(hub: Hub, path: string, info: () => unknown): Promis
   });
 }
 
-async function handle(hub: Hub, req: Request, info: () => unknown, emit: (e: Event) => void): Promise<Response> {
+async function handle(hub: Hub, req: Request, info: () => unknown, emit: (e: Event) => void, signal?: AbortSignal): Promise<Response> {
   const session = req.session ?? 'default';
   const timeoutMs = req.timeoutMs ?? 30000;
   switch (req.cmd) {
@@ -73,7 +76,7 @@ async function handle(hub: Hub, req: Request, info: () => unknown, emit: (e: Eve
     case 'tabs':
       return { ok: true, data: await hub.listUserTabs() };
     case 'js': {
-      const r = await hub.runJs(session, req.code ?? '', timeoutMs, emit);
+      const r = await hub.runJs(session, req.code ?? '', timeoutMs, emit, signal);
       return r.ok ? { ok: true, output: r.output ?? '' } : { ok: false, error: r.error ?? 'error', output: r.output };
     }
     case 'claim':

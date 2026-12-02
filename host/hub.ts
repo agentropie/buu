@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Kernel } from './kernel-handle.ts';
 import type { Event } from './server.ts';
 import type { ExtensionChannel } from './ext.ts';
@@ -94,6 +95,9 @@ export class Hub {
       case 'tabRemoved':
         this.#removeTab(e.tabId);
         break;
+      case 'lite.url':
+        if (!this.cdp && typeof e.url === 'string') s?.kernel?.updateLiteUrl(e.tabId, e.url);
+        break;
       case 'handoffDone':
       case 'handoffAborted': {
         const owner = this.sessions.get(this.tabToSession.get(e.tabId) ?? '');
@@ -147,6 +151,7 @@ export class Hub {
 
   async #kernel(s: Session, timeoutMs: number): Promise<Kernel> {
     if (s.kernel && !s.kernel.dead) return s.kernel;
+    const kernelId = this.cdp ? undefined : randomUUID();
     const k = new Kernel(
       s.name,
       { cdp: this.cdp, cdpUrl: `${this.relayBase}/${s.name}`, browser: this.browser },
@@ -156,7 +161,16 @@ export class Hub {
         s.kernel = undefined;
         this.#endHandoff(s, new Error('handoff stopped: the kernel exited'));
       },
-      (op, payload) => this.#kernelRequest(s, op, payload),
+      (op, payload) => this.#kernelRequest(s, k, kernelId, op, payload),
+      kernelId ? {
+        stop: () => { void this.ext.call('lite.cancel', { session: s.name, kernelId }).catch(() => {}); },
+        updateDeadline: () => {
+          const call = k.callDeadline;
+          if (call) void this.ext.call('lite.deadline', {
+            session: s.name, kernelId, targetCallId: call.callId, deadline: call.deadline,
+          }).catch(() => {});
+        },
+      } : undefined,
     );
     s.kernel = k;
     const r = await k.call('init', { timeoutMs }, timeoutMs);
@@ -174,13 +188,15 @@ export class Hub {
     return typeof tabId === 'number' && s.tabs.has(tabId) && this.tabToSession.get(tabId) === s.name;
   }
 
-  async #kernelRequest(s: Session, op: string, m: Record<string, unknown>): Promise<unknown> {
+  async #kernelRequest(s: Session, k: Kernel, kernelId: string | undefined, op: string, m: Record<string, unknown>): Promise<unknown> {
     if (!this.cdp) {
       if (op === 'lite.pages') return [...s.tabs.keys()].filter((id) => this.#ownsTab(s, id));
       if (op === 'lite.create') return this.createTab(s);
       if (LITE_TAB_REQUESTS.has(op)) {
         if (!this.#ownsTab(s, m.tabId)) throw new Error('buu lite: tab does not belong to this session');
-        return this.ext.call(op, { ...m, session: s.name });
+        const deadline = k.callDeadline;
+        if (!deadline) throw new Error('buu lite: no active kernel call');
+        return this.ext.call(op, { ...m, session: s.name, kernelId, ...deadline });
       }
     }
     switch (op) {
@@ -258,9 +274,10 @@ export class Hub {
     if (s) this.#endHandoff(s, new Error('handoff stopped: the buu command ended'));
   }
 
-  runJs(name: string, code: string, timeoutMs: number, emit?: (e: Event) => void) {
+  runJs(name: string, code: string, timeoutMs: number, emit?: (e: Event) => void, signal?: AbortSignal) {
     const s = this.session(name);
     return this.#serial(s, async () => {
+      signal?.throwIfAborted();
       if (s.tookBack !== undefined) {
         const id = s.tookBack;
         s.tookBack = undefined;
@@ -270,7 +287,13 @@ export class Hub {
       await Promise.all([...s.conns].map((c) => c.reattachLost()));
       await this.ext.call('setRunning', { session: name, running: true }).catch(() => {});
       s.emit = emit;
+      const abort = () => {
+        this.abortCall(name);
+        k.kill();
+      };
+      signal?.addEventListener('abort', abort, { once: true });
       try {
+        signal?.throwIfAborted();
         return (await k.call('js', { code }, timeoutMs)) as { ok: boolean; output?: string; error?: string };
       } catch (e) {
         if (s.tookBack !== undefined) {
@@ -280,6 +303,7 @@ export class Hub {
         }
         throw e;
       } finally {
+        signal?.removeEventListener('abort', abort);
         s.emit = undefined;
         await this.ext.call('setRunning', { session: name, running: false }).catch(() => {});
       }
